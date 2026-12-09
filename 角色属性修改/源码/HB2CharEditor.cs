@@ -520,7 +520,7 @@ namespace HB2CharEditor
     {
         public const string GUID = "com.aquaregia.hb2.chareditor";
         public const string NAME = "HB2 Character Editor";
-        public const string VERSION = "0.6.0";
+        public const string VERSION = "0.6.1";
 
         internal static ManualLogSource Log;
         static ConfigEntry<bool> CfgVerbose;
@@ -728,6 +728,12 @@ namespace HB2CharEditor
                 sk.SetSkin(want);
                 sk.SetSlotsToSetupPose();
                 AppliedSkin[hero] = id;
+
+                // ★ 换 skin 会把脸上各部位（脸/鼻/眼/眉/嘴/胡/配/发）的附件一并清空，
+                //   必须紧跟一次贴脸，否则会出现「从营地出发后头消失」。
+                //   顺序必须是 SetSkin → RefreshHeroFace，反过来会被 skin 覆盖掉。
+                try { hero.RefreshHeroFace(); }
+                catch (Exception e2) { Log?.LogWarning("[Skin] 贴脸失败: " + e2.Message); }
             }
             catch (Exception e) { Log?.LogError("[Skin] " + e.Message); }
         }
