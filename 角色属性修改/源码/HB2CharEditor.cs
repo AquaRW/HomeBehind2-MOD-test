@@ -303,7 +303,7 @@ namespace HB2CharEditor
                 var gd = ReGameDataController.Instance;
                 var b = gd?.heroSpeDataBase;
                 if (b != null && i >= 0 && i < b.Count && b[i] != null && !string.IsNullOrEmpty(b[i].name))
-                    return b[i].name;
+                    return b[i].name.Replace("百分比", "");   // 游戏显示时也去掉"百分比"字样，数值后面带 %
             }
             catch { }
             return "idx" + i;
@@ -333,6 +333,44 @@ namespace HB2CharEditor
             }
             catch (Exception e) { CharEditorPlugin.Log?.LogError("[Spe] " + e.Message); }
         }
+
+        /// 该类型是否按百分比显示（游戏内 showPercent）
+        public static bool SpeIsPercent(int i)
+        {
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                var b = gd?.heroSpeDataBase;
+                if (b != null && i >= 0 && i < b.Count && b[i] != null) return b[i].showPercent;
+            }
+            catch { }
+            return false;
+        }
+
+        /// 存储值 → 显示值（百分比类型 ×100）
+        public static float SpeRawToDisplay(int i, float raw) => SpeIsPercent(i) ? raw * 100f : raw;
+
+        /// 显示值 → 存储值
+        public static float SpeDisplayToRaw(int i, float disp) => SpeIsPercent(i) ? disp / 100f : disp;
+
+        /// " +6%" / " +0.11" 这样的显示文本（与游戏内格式一致）
+        public static string SpeValueText(float raw, bool pct)
+        {
+            float d = pct ? raw * 100f : raw;
+            if (Math.Abs(d) < 1e-9f) return pct ? "0%" : "0";
+            return d.ToString(pct ? "+0.##;-0.##;0" : "+0.###;-0.###;0") + (pct ? "%" : "");
+        }
+
+        /// 按显示值增减（供面板的 ±按钮用）
+        public static void SpeAddDisplay(HeroData hd, int i, float deltaDisplay)
+        {
+            float disp = SpeRawToDisplay(i, SpeGet(hd, i)) + deltaDisplay;
+            SpeSet(hd, i, SpeDisplayToRaw(i, disp));
+        }
+
+        /// 直接设定显示值（供精确输入用）
+        public static void SpeSetDisplay(HeroData hd, int i, float displayValue)
+            => SpeSet(hd, i, SpeDisplayToRaw(i, displayValue));
 
         /// 单项在游戏里显示成什么样（"+6 生命上限" / "+6% 伤势抗性"）
         public static string SpeLine(HeroData hd, int i)
@@ -482,7 +520,7 @@ namespace HB2CharEditor
     {
         public const string GUID = "com.aquaregia.hb2.chareditor";
         public const string NAME = "HB2 Character Editor";
-        public const string VERSION = "0.2.0";
+        public const string VERSION = "0.6.0";
 
         internal static ManualLogSource Log;
         static ConfigEntry<bool> CfgVerbose;
@@ -500,7 +538,8 @@ namespace HB2CharEditor
         string _presetName = "preset1";
         List<HeroData> _roster = new List<HeroData>();
         float _rosterTimer;
-        int _jobCursor = -1;
+        bool _skinPickerOpen, _jobPickerOpen;
+        Vector2 _skinScroll, _jobScroll;
 
         // 持久化
         static readonly Dictionary<string, int> Wardrobe = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -620,6 +659,28 @@ namespace HB2CharEditor
             }
             catch { }
             return "skin" + id + (hd != null && hd.sex != 0 ? "f" : "");
+        }
+
+        /// 列出当前性别有素材的服装 id（一次性遍历，供下拉框用）
+        private static List<int> ValidSkins(int sex)
+        {
+            var res = new List<int>();
+            Spine.SkeletonData data = null;
+            try
+            {
+                foreach (var hero in LiveHeroes())
+                {
+                    var sa = hero != null ? hero.heroSkeleton : null;
+                    if (sa != null && sa.skeleton != null && sa.skeleton.Data != null) { data = sa.skeleton.Data; break; }
+                }
+            }
+            catch { }
+            for (int id = 0; id <= 50; id++)
+            {
+                if (data == null) { res.Add(id); continue; }
+                try { if (data.FindSkin(SkinName(id, sex)) != null) res.Add(id); } catch { }
+            }
+            return res;
         }
 
         private static bool IsSkinValid(int id, int sex)
@@ -789,7 +850,7 @@ namespace HB2CharEditor
                 string job = JobName(hd);
                 string label = $"{hd.name}  {job}  Lv{hd.lv}  {(hd.sex != 0 ? "女" : "男")}";
                 bool now = _sel == i;
-                if (GUILayout.Toggle(now, label, "Button") && !now) { _sel = i; _jobCursor = -1; }
+                if (GUILayout.Toggle(now, label, "Button") && !now) { _sel = i; _skinPickerOpen = false; _jobPickerOpen = false; }
             }
             GUILayout.EndScrollView();
             if (GUILayout.Button("刷新全部")) { RefreshRoster(); foreach (var h in _roster) Scripts.Recalc(h); }
@@ -874,11 +935,37 @@ namespace HB2CharEditor
             GUILayout.Label("—— 服装（跨职业，不影响职业属性）——");
             GUILayout.BeginHorizontal();
             int wid = WardrobeIdFor(cur);
-            if (GUILayout.Button("◀", GUILayout.Width(28))) SetWardrobe(cur, StepSkin(cur, wid, -1));
-            GUILayout.Label(wid < 0 ? "跟随职业（默认）" : $"穿 [{wid}] {JobNameById(wid)}{(IsSkinValid(wid, cur.sex) ? "" : "（无此性别版）")}", GUILayout.Width(320));
-            if (GUILayout.Button("▶", GUILayout.Width(28))) SetWardrobe(cur, StepSkin(cur, wid, +1));
-            if (GUILayout.Button("恢复职业装", GUILayout.Width(100))) SetWardrobe(cur, -1);
+            GUILayout.Label("服装", GUILayout.Width(46));
+            string widLabel = wid < 0 ? "跟随职业（默认）" : $"[{wid}] {JobNameById(wid)}";
+            if (GUILayout.Button(widLabel + (_skinPickerOpen ? "  ▲" : "  ▼"), GUILayout.Width(330)))
+                _skinPickerOpen = !_skinPickerOpen;
+            if (GUILayout.Button("恢复职业装", GUILayout.Width(100))) { SetWardrobe(cur, -1); _skinPickerOpen = false; }
             GUILayout.EndHorizontal();
+
+            if (_skinPickerOpen)
+            {
+                var valid = ValidSkins(cur.sex);
+                _skinScroll = GUILayout.BeginScrollView(_skinScroll, GUILayout.Height(150));
+                bool follow = wid < 0;
+                if (GUILayout.Toggle(follow, "跟随职业（默认）", "Button") && !follow)
+                {
+                    SetWardrobe(cur, -1);
+                    _skinPickerOpen = false;
+                }
+                foreach (int id in valid)
+                {
+                    bool sel = wid == id;
+                    string label = $"[{id}] {JobNameById(id)}";
+                    if (GUILayout.Toggle(sel, sel ? "★ " + label : label, "Button") && !sel)
+                    {
+                        SetWardrobe(cur, id);
+                        _skinPickerOpen = false;
+                        break;
+                    }
+                }
+                GUILayout.EndScrollView();
+                GUILayout.Label($"当前性别可用服装 {valid.Count} 套（自动按性别过滤）");
+            }
 
             GUILayout.Space(8);
             GUILayout.Label("—— 预设 ——");
@@ -1006,44 +1093,124 @@ namespace HB2CharEditor
         }
 
         // ---------------------------------------------------------- 页签 2 天赋加成
+        // 游戏内显示规则（IL 实证）：
+        //   showPercent = true  → 显示值 = 存储值 × 100，带 %
+        //   showPercent = false → 显示值 = 存储值
+        //   （HUD 里「天赋 +10%」存的就是 0.1；「力量 +5」存的就是 5）
         private bool _showAllSpe;
+        private int _speSel = -1;
+        private string _speInput = "";
 
         private void DrawSpeTab(HeroData cur)
         {
-            GUILayout.Label("—— 角色天赋加成（就是游戏里角色面板的「天赋」页）——");
-            GUILayout.Label("这里汇总了三种来源：开局 roll 的角色天赋 + 职业天赋树 + 事件奖励（读书/药水/特训等）。");
-            GUILayout.Label($"当前非零项 {Scripts.SpeNonZero(cur)} / {Scripts.SpeCount()} 项。改「点数」即可，右侧是游戏自己的文案。");
+            GUILayout.Label("—— 角色天赋加成（数字与游戏内「天赋」页完全一致）——");
+            GUILayout.Label("百分比类：输入 10 = +10%（游戏内部存 0.1）｜数值类：输入 5 = +5｜都支持小数");
 
             GUILayout.BeginHorizontal();
-            _showAllSpe = GUILayout.Toggle(_showAllSpe, "显示全部 26 项（可用于新增条目）", GUILayout.Width(260));
-            if (GUILayout.Button("清零全部加成", GUILayout.Width(130))) Scripts.ClearAllSpe(cur);
+            _showAllSpe = GUILayout.Toggle(_showAllSpe, "显示全部 26 项", GUILayout.Width(150));
+            if (GUILayout.Button("清零全部加成", GUILayout.Width(120))) { Scripts.ClearAllSpe(cur); _speSel = -1; _speInput = ""; }
+            GUILayout.Label($"非零 {Scripts.SpeNonZero(cur)} / {Scripts.SpeCount()} 项", GUILayout.Width(150));
             GUILayout.Label("⚠ 清零会同时清掉职业天赋与事件奖励", GUILayout.Width(280));
             GUILayout.EndHorizontal();
 
-            GUILayout.Space(4);
+            GUILayout.Space(2);
             int count = Scripts.SpeCount();
             for (int i = 0; i < count; i++)
             {
-                float v = Scripts.SpeGet(cur, i);
-                bool nz = Math.Abs(v) > 0.0001f;
+                float raw = Scripts.SpeGet(cur, i);
+                bool nz = Math.Abs(raw) > 1e-6f;
                 if (!nz && !_showAllSpe) continue;
 
+                bool pct = Scripts.SpeIsPercent(i);
+                float fine = pct ? 0.1f : 0.1f;        // 细步长（显示单位）
+                float coarse = pct ? 1f : 1f;          // 粗步长（显示单位）
+
                 GUILayout.BeginHorizontal();
-                var old = GUI.color;
+                Color old = GUI.color;
                 if (!nz) GUI.color = new Color(0.62f, 0.62f, 0.62f);
-                GUILayout.Label($"{i,2}. {Scripts.SpeName(i)}", GUILayout.Width(120));
-                if (GUILayout.Button("-", GUILayout.Width(24))) Scripts.SpeSet(cur, i, v - 1f);
-                GUILayout.Label(v.ToString("0.##"), GUILayout.Width(50));
-                if (GUILayout.Button("+", GUILayout.Width(24))) Scripts.SpeSet(cur, i, v + 1f);
-                if (GUILayout.Button("+5", GUILayout.Width(34))) Scripts.SpeSet(cur, i, v + 5f);
-                if (GUILayout.Button("清零", GUILayout.Width(46))) Scripts.SpeSet(cur, i, 0f);
+                GUILayout.Label($"{i,2}. {Scripts.SpeName(i)}", GUILayout.Width(150));
+                GUILayout.Label(Scripts.SpeValueText(raw, pct), GUILayout.Width(96));
+                if (GUILayout.Button("-1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, -coarse);
+                if (GUILayout.Button("-0.1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, -fine);
+                if (GUILayout.Button("+0.1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, +fine);
+                if (GUILayout.Button("+1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, +coarse);
                 GUI.color = old;
-                GUILayout.Label("→ " + Scripts.SpeLine(cur, i), GUILayout.Width(240));
+                bool isSel = _speSel == i;
+                if (GUILayout.Toggle(isSel, isSel ? "● 选中" : "选中", "Button", GUILayout.Width(60)) && !isSel)
+                {
+                    _speSel = i;
+                    _speInput = "";
+                }
                 GUILayout.EndHorizontal();
             }
 
+            // ---------------- 精确输入区 ----------------
             GUILayout.Space(6);
-            GUILayout.Label("说明：中间的数字是游戏内部的「点数」，右侧文案 = 点数 × 该类型的换算系数（百分比类会显示 %）。");
+            GUILayout.Label("—— 精确输入（点上面的「选中」选择要改的项）——");
+            if (_speSel < 0 || _speSel >= count)
+            {
+                GUILayout.Label("尚未选中任何项。");
+                return;
+            }
+
+            bool pctSel = Scripts.SpeIsPercent(_speSel);
+            float curRaw = Scripts.SpeGet(cur, _speSel);
+            GUILayout.Label($"目标：{_speSel}. {Scripts.SpeName(_speSel)}   当前 {Scripts.SpeValueText(curRaw, pctSel)}   "
+                          + (pctSel ? "（输入 10 = +10%）" : "（输入 5 = +5）"));
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("输入", GUILayout.Width(36));
+            GUILayout.Label(string.IsNullOrEmpty(_speInput) ? "—" : _speInput, GUILayout.Width(130));
+            if (GUILayout.Button("应用", GUILayout.Width(70))) ApplySpeInput(cur, pctSel);
+            if (GUILayout.Button("清空输入", GUILayout.Width(84))) _speInput = "";
+            if (GUILayout.Button("该项归零", GUILayout.Width(84))) { Scripts.SpeSet(cur, _speSel, 0f); _speInput = ""; }
+            GUILayout.EndHorizontal();
+
+            // 数字键盘（纯鼠标操作，避免输入框抢焦点的问题）
+            GUILayout.BeginHorizontal();
+            for (int d = 1; d <= 7; d++) { int dd = d; if (GUILayout.Button(dd.ToString(), GUILayout.Width(38))) AppendSpeInput(dd.ToString()); }
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            for (int d = 8; d <= 9; d++) { int dd = d; if (GUILayout.Button(dd.ToString(), GUILayout.Width(38))) AppendSpeInput(dd.ToString()); }
+            if (GUILayout.Button("0", GUILayout.Width(38))) AppendSpeInput("0");
+            if (GUILayout.Button(".", GUILayout.Width(38))) AppendSpeInput(".");
+            if (GUILayout.Button("±", GUILayout.Width(38))) ToggleSpeSign();
+            if (GUILayout.Button("←", GUILayout.Width(38))) BackspaceSpeInput();
+            GUILayout.Label("支持负数与小数", GUILayout.Width(140));
+            GUILayout.EndHorizontal();
+        }
+
+        private void AppendSpeInput(string s)
+        {
+            if (s == "." && _speInput.Contains(".")) return;
+            if (s == "." && (_speInput.Length == 0 || _speInput == "-")) _speInput += "0";
+            if (_speInput.Replace("-", "").Replace(".", "").Length >= 7) return;   // 防止无限长
+            _speInput += s;
+        }
+
+        private void ToggleSpeSign()
+        {
+            if (_speInput.StartsWith("-")) _speInput = _speInput.Substring(1);
+            else _speInput = "-" + _speInput;
+        }
+
+        private void BackspaceSpeInput()
+        {
+            if (_speInput.Length > 0) _speInput = _speInput.Substring(0, _speInput.Length - 1);
+        }
+
+        private void ApplySpeInput(HeroData cur, bool pct)
+        {
+            float disp;
+            if (!float.TryParse(_speInput, System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out disp))
+            {
+                Log.LogWarning($"[Spe] 输入无效：\"{_speInput}\"（只接受数字、小数点和负号）");
+                return;
+            }
+            Scripts.SpeSetDisplay(cur, _speSel, disp);
+            Log.LogInfo($"[Spe] {Scripts.SpeName(_speSel)} 设为 {disp}{(pct ? "%" : "")}");
+            _speInput = "";
         }
 
         // ---------------------------------------------------------- 页签 3 职业·天赋树
@@ -1066,16 +1233,33 @@ namespace HB2CharEditor
             GUILayout.Label("—— 职业（切换会：清空已选天赋 → 洗点 → 换技能，与游戏剧情转职一致）——");
             GUILayout.BeginHorizontal();
             int curId = CurrentJobId(cur);
-            if (_jobCursor < 0) _jobCursor = curId;
-            if (GUILayout.Button("◀", GUILayout.Width(30))) _jobCursor = StepJob(_jobCursor, -1);
-            GUILayout.Label($"[{_jobCursor}] {JobNameById(_jobCursor)}", GUILayout.Width(260));
-            if (GUILayout.Button("▶", GUILayout.Width(30))) _jobCursor = StepJob(_jobCursor, +1);
-            if (GUILayout.Button("应用此职业", GUILayout.Width(110)))
-            {
-                if (Scripts.ChangeJob(cur, _jobCursor)) Log.LogInfo($"[Job] {cur.name} → {JobNameById(_jobCursor)}");
-            }
-            if (GUILayout.Button("重置为当前", GUILayout.Width(90))) _jobCursor = curId;
+            GUILayout.Label("职业", GUILayout.Width(46));
+            if (GUILayout.Button($"[{curId}] {JobNameById(curId)}" + (_jobPickerOpen ? "  ▲" : "  ▼"), GUILayout.Width(330)))
+                _jobPickerOpen = !_jobPickerOpen;
+            GUILayout.Label("选中的职业会立即应用", GUILayout.Width(200));
             GUILayout.EndHorizontal();
+
+            if (_jobPickerOpen)
+            {
+                _jobScroll = GUILayout.BeginScrollView(_jobScroll, GUILayout.Height(200));
+                for (int id = 0; id <= 50; id++)
+                {
+                    var jobItem = JobById(id);
+                    if (jobItem == null) continue;
+                    bool sel = id == curId;
+                    string label = $"[{id}] {jobItem.name}{(jobItem.hide ? "（隐藏职业）" : "")}";
+                    if (GUILayout.Toggle(sel, sel ? "★ " + label : label, "Button") && !sel)
+                    {
+                        if (Scripts.ChangeJob(cur, id))
+                        {
+                            Log.LogInfo($"[Job] {cur.name} → {JobNameById(id)}");
+                            _jobPickerOpen = false;
+                            _jobScroll = Vector2.zero;
+                        }
+                    }
+                }
+                GUILayout.EndScrollView();
+            }
 
             GUILayout.Space(4);
             GUILayout.Label("—— 主动技能（解锁门槛来自游戏常量 GlobalData.UnlockSkillLv）——");
