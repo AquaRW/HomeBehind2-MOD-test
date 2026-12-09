@@ -1,0 +1,1242 @@
+// HB2CharEditor v0.2 — 归家异途2 角色编辑器（外貌 / 属性 / 天赋·职业）
+// Unity 2017.4.30f1 / Mono x64 / BepInEx 5.4.23.6
+//
+// 机制依据（全部由 Assembly-CSharp 的 IL 实证，见 属性天赋职业_数据勘察.md）:
+//   外貌   HeroData.heroFaceData.faceID[8]（GlobalData.FaceTypeName = 脸鼻眼眉嘴胡配发，-1=隐藏）
+//          → Hero.RefreshHeroFace() + HeroFaceController.GenerateHeroFace()
+//   服装   spine skin = "skin" + JobData.skinID + (女?"f":"")  → Skeleton.SetSkin()
+//   属性   RePlayer.CountArmyInfo(hd,true) 是唯一重算入口
+//          聚合 baseAttri + baseSpeAddData + 年龄/身高/体重/兴趣 + buff + 装备 + 队伍
+//   天赋   JobData.talent[i].talentChoice[j] → AddTalent 累加进 baseSpeAddData
+//          第 i 层需 lv >= (i+1)*5；talentAdded 记录每层选了第几项
+//          ⚠ baseSpeAddData 还含读书/药水/特训等事件奖励 → 只能用差值法，禁止整体重置
+//   职业   jobName + skillData 整体替换 + 技能等级按 GlobalData.UnlockSkillLv 重置
+//
+// UI 结构参考 Workshop 3352620249（太吾 ScriptTrainer 整合版）:
+//   页签导航 / 顶部显示当前角色 / 刷新全部 / 数值实时显示 / 范围校验 / 功能层与UI层分离
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using BepInEx;
+using BepInEx.Configuration;
+using BepInEx.Logging;
+using UnityEngine;
+
+namespace HB2CharEditor
+{
+    [Serializable]
+    public class PresetData
+    {
+        public string name = "preset";
+        public int sex;
+        public List<int> faceID = new List<int>();
+        public int skinId = -1;
+        public string note = "";
+    }
+
+    // ===================================================================== 功能层
+    internal static class Scripts
+    {
+        public static string[] PartNames()
+        {
+            try { var n = GlobalData.FaceTypeName; if (n != null && n.Length >= 8) return n; } catch { }
+            return new[] { "脸", "鼻", "眼", "眉", "嘴", "胡", "配", "发" };
+        }
+
+        public static string[] AttriNames()
+        {
+            try { var n = GlobalData.AttriName; if (n != null && n.Length >= 5) return n; } catch { }
+            return new[] { "力量", "敏捷", "智力", "体质", "意志" };
+        }
+
+        public static int[] UnlockSkillLv()
+        {
+            try { var a = GlobalData.UnlockSkillLv; if (a != null && a.Length >= 3) return a; } catch { }
+            return new[] { 0, 5, 10 };
+        }
+
+        public static int MaxLevel()
+        {
+            try { int m = GlobalData.MaxLv; if (m > 1) return m; } catch { }
+            return 100;
+        }
+
+        /// 改等级：必须联动 ①最大经验 ②技能解锁 ③属性点补发（可选），否则会出半残角色
+        public static void SetLevel(HeroData hd, int newLv, bool grantAttri)
+        {
+            if (hd == null) return;
+            int old = hd.lv;
+            newLv = Mathf.Clamp(newLv, 1, MaxLevel());
+            if (newLv == old) return;
+            hd.lv = newLv;
+
+            try { hd.maxExp = hd.GetMaxExp(); } catch { }
+            if (hd.exp > hd.maxExp) hd.exp = hd.maxExp;
+
+            // 技能解锁（与 RePlayer.LevelUp 同规则：未解锁且达标 → 0 级）
+            try
+            {
+                var unlock = UnlockSkillLv();
+                if (hd.skillLevel != null)
+                    for (int i = 0; i < hd.skillLevel.Count && i < unlock.Length; i++)
+                        if (hd.skillLevel[i] < 0 && newLv >= unlock[i]) hd.skillLevel[i] = 0;
+            }
+            catch { }
+
+            // 升级补发属性点（游戏原生每级 +2，可用 attriEveryLv 覆盖）
+            if (grantAttri && newLv > old)
+            {
+                int per = (hd.attriEveryLv > 0) ? hd.attriEveryLv : 2;
+                hd.leftAttri += per * (newLv - old);
+            }
+
+            Recalc(hd);
+        }
+
+        public static List<int> FaceList(HeroData hd)
+        {
+            if (hd == null) return new List<int>();
+            if (hd.heroFaceData == null) hd.heroFaceData = new HeroFaceData();
+            var l = hd.heroFaceData.faceID;
+            if (l == null) { l = new List<int>(); hd.heroFaceData.faceID = l; }
+            while (l.Count < 8) l.Add(-1);
+            return l;
+        }
+
+        public static List<int> BaseAttri(HeroData hd)
+        {
+            var l = hd.baseAttri;
+            if (l == null) { l = new List<int>(); hd.baseAttri = l; }
+            while (l.Count < 5) l.Add(1);
+            return l;
+        }
+
+        public static JobData Job(HeroData hd)
+        {
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                if (gd == null || hd == null || string.IsNullOrEmpty(hd.jobName)) return null;
+                return gd.GetJobData(hd.jobName);
+            }
+            catch { return null; }
+        }
+
+        public static JobData JobById(int id)
+        {
+            try { var gd = ReGameDataController.Instance; return gd != null ? gd.GetJobData(id) : null; }
+            catch { return null; }
+        }
+
+        public static string SpeText(HeroSpeAddData d)
+        {
+            if (d == null) return "（无）";
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                if (gd != null)
+                {
+                    string s = gd.GetSpeDescribeText(d, false);
+                    if (!string.IsNullOrEmpty(s)) return s;
+                }
+            }
+            catch { }
+            try
+            {
+                if (d.heroSpeAddData == null) return "（无）";
+                var names = AttriNames();
+                var parts = new List<string>();
+                for (int i = 0; i < d.heroSpeAddData.Count && i < names.Length; i++)
+                    if (Math.Abs(d.heroSpeAddData[i]) > 0.001f) parts.Add($"{names[i]}{d.heroSpeAddData[i]:+0.##;-0.##}");
+                return parts.Count == 0 ? "（无加成）" : string.Join(" ", parts.ToArray());
+            }
+            catch { return "（无法解析）"; }
+        }
+
+        // 重算（唯一入口）
+        public static void Recalc(HeroData hd, bool withVisual = false)
+        {
+            if (hd == null) return;
+            try
+            {
+                var rp = RePlayer.Instance;
+                if (rp != null) rp.CountArmyInfo(hd, true);
+                hd.heroDetailDirty = true;
+            }
+            catch (Exception e) { CharEditorPlugin.Log?.LogError("[Recalc] " + e.Message); }
+            if (withVisual) RefreshVisual(hd);
+        }
+
+        public static void RefreshVisual(HeroData hd)
+        {
+            try
+            {
+                foreach (var hero in CharEditorPlugin.LiveHeroes())
+                {
+                    if (hero == null || hero.heroData != hd) continue;
+                    try { hero.RefreshHeroFace(); } catch { }
+                    try
+                    {
+                        if (hero.heroIcon != null && hero.heroIcon.heroFaceController != null)
+                            hero.heroIcon.heroFaceController.GenerateHeroFace(hd);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // ---------------- 天赋 ----------------
+        public static int TalentsChosen(HeroData hd) => hd?.talentAdded?.Count ?? 0;
+
+        public static List<HeroSpeAddData> TierChoices(HeroData hd, int tier)
+        {
+            var jd = Job(hd);
+            if (jd == null || jd.talent == null || tier < 0 || tier >= jd.talent.Count) return null;
+            var t = jd.talent[tier];
+            return t?.talentChoice;
+        }
+
+        public static bool SelectTalent(HeroData hd, int tier, int choice)
+        {
+            try
+            {
+                var choices = TierChoices(hd, tier);
+                if (choices == null || choice < 0 || choice >= choices.Count) return false;
+                if (hd.baseSpeAddData == null) hd.baseSpeAddData = new HeroSpeAddData();
+
+                int chosen = TalentsChosen(hd);
+                if (tier > chosen) return false;                  // 只能按层顺序选
+
+                if (tier == chosen)
+                {
+                    hd.baseSpeAddData = hd.baseSpeAddData + choices[choice];
+                    hd.talentAdded.Add(choice);
+                }
+                else
+                {
+                    if (hd.talentAdded[tier] == choice) return false;
+                    var old = TierChoices(hd, tier);
+                    int oldIdx = hd.talentAdded[tier];
+                    if (old != null && oldIdx >= 0 && oldIdx < old.Count)
+                        hd.baseSpeAddData = hd.baseSpeAddData - old[oldIdx];
+                    hd.baseSpeAddData = hd.baseSpeAddData + choices[choice];
+                    hd.talentAdded[tier] = choice;
+                }
+                Recalc(hd);
+                return true;
+            }
+            catch (Exception e) { CharEditorPlugin.Log?.LogError("[Talent] " + e.Message); return false; }
+        }
+
+        public static void ClearTalents(HeroData hd)
+        {
+            try
+            {
+                if (hd?.talentAdded == null) return;
+                for (int i = hd.talentAdded.Count - 1; i >= 0; i--)
+                {
+                    var choices = TierChoices(hd, i);
+                    int idx = hd.talentAdded[i];
+                    if (choices != null && idx >= 0 && idx < choices.Count)
+                        hd.baseSpeAddData = hd.baseSpeAddData - choices[idx];
+                }
+                hd.talentAdded.Clear();
+                Recalc(hd);
+            }
+            catch (Exception e) { CharEditorPlugin.Log?.LogError("[Talent] clear: " + e.Message); }
+        }
+
+        // ---------------- 职业 ----------------
+        public static bool ChangeJob(HeroData hd, int jobId)
+        {
+            try
+            {
+                var jd = JobById(jobId);
+                if (jd == null || hd == null) return false;
+                if (hd.jobName == jd.name) return false;
+
+                ClearTalents(hd);                    // 天赋树随职业变 → 先按差值回滚
+                hd.jobName = jd.name;
+                if (hd.skillData == null) hd.skillData = new List<SkillData>();
+                hd.skillData.Clear();
+                if (jd.skill != null)
+                    for (int i = 0; i < jd.skill.Count; i++) hd.skillData.Add(jd.skill[i]);
+
+                // 技能等级按解锁门槛重置
+                var unlock = UnlockSkillLv();
+                if (hd.skillLevel == null) hd.skillLevel = new List<int>();
+                int slots = 3;
+                hd.skillLevel.Clear();
+                for (int i = 0; i < slots; i++)
+                {
+                    int need = i < unlock.Length ? unlock[i] : 0;
+                    hd.skillLevel.Add(hd.lv >= need ? 0 : -1);
+                }
+
+                Recalc(hd, true);
+                CharEditorPlugin.ApplySkinFor(hd);   // 服装跟着职业变（若有自定义服装则用自定义）
+                return true;
+            }
+            catch (Exception e) { CharEditorPlugin.Log?.LogError("[Job] " + e.Message); return false; }
+        }
+
+        // ---------------- 天赋加成（含角色天赋 roll 点 / 职业天赋 / 事件奖励）----------------
+        public static int SpeCount()
+        {
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                if (gd != null && gd.heroSpeDataBase != null && gd.heroSpeDataBase.Count > 0)
+                    return gd.heroSpeDataBase.Count;
+            }
+            catch { }
+            return 26;
+        }
+
+        public static string SpeName(int i)
+        {
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                var b = gd?.heroSpeDataBase;
+                if (b != null && i >= 0 && i < b.Count && b[i] != null && !string.IsNullOrEmpty(b[i].name))
+                    return b[i].name;
+            }
+            catch { }
+            return "idx" + i;
+        }
+
+        public static float SpeGet(HeroData hd, int i)
+        {
+            try
+            {
+                var d = hd?.baseSpeAddData;
+                if (d?.heroSpeAddData == null || i < 0 || i >= d.heroSpeAddData.Count) return 0f;
+                return d.heroSpeAddData[i];
+            }
+            catch { return 0f; }
+        }
+
+        public static void SpeSet(HeroData hd, int i, float v)
+        {
+            try
+            {
+                if (hd.baseSpeAddData == null) hd.baseSpeAddData = new HeroSpeAddData();
+                var l = hd.baseSpeAddData.heroSpeAddData;
+                if (l == null) return;
+                while (l.Count <= i) l.Add(0f);
+                l[i] = v;
+                Recalc(hd);
+            }
+            catch (Exception e) { CharEditorPlugin.Log?.LogError("[Spe] " + e.Message); }
+        }
+
+        /// 单项在游戏里显示成什么样（"+6 生命上限" / "+6% 伤势抗性"）
+        public static string SpeLine(HeroData hd, int i)
+        {
+            try
+            {
+                var tmp = new HeroSpeAddData();
+                while (tmp.heroSpeAddData.Count <= i) tmp.heroSpeAddData.Add(0f);
+                tmp.heroSpeAddData[i] = SpeGet(hd, i);
+                var gd = ReGameDataController.Instance;
+                if (gd != null)
+                {
+                    string s = gd.GetSpeDescribeText(tmp, false);
+                    if (!string.IsNullOrEmpty(s)) return s.Replace("\n", " ");
+                }
+            }
+            catch { }
+            return SpeGet(hd, i).ToString("+0.##;-0.##;0") + " " + SpeName(i);
+        }
+
+        public static int SpeNonZero(HeroData hd)
+        {
+            int n = 0;
+            int c = SpeCount();
+            for (int i = 0; i < c; i++) if (Math.Abs(SpeGet(hd, i)) > 0.0001f) n++;
+            return n;
+        }
+
+        public static void ClearAllSpe(HeroData hd)
+        {
+            try
+            {
+                if (hd.baseSpeAddData?.heroSpeAddData == null) return;
+                for (int i = 0; i < hd.baseSpeAddData.heroSpeAddData.Count; i++) hd.baseSpeAddData.heroSpeAddData[i] = 0f;
+                Recalc(hd);
+            }
+            catch (Exception e) { CharEditorPlugin.Log?.LogError("[Spe] clear: " + e.Message); }
+        }
+
+        // ---------------- 品质（星级 star 1~5）----------------
+        // 与 star 挂钩的四件事（IL 实证）:
+        //   ① 开局基础属性点总数 = 5*(star-1) + Random.Range(1, 5*star)   （生成时）
+        //   ② 开局角色天赋点数   = Random.Range(rareData[star+1].pointMin, pointMax+1)（生成时）
+        //   ③ 图标颜色 / 品质名  = rareData[star+1].rareColor / rareName
+        //   ④ 角色价值 GetFinalValue = 50 * (2^(star-1) + lv*0.75) * (1+valueAddRate) * shopPriceRate
+        //      遣散返还也与 star 成正比
+        public static RareData Rarity(int star)
+        {
+            try
+            {
+                var rc = ReGameController.Instance;
+                var l = rc?.rareData;
+                if (l == null) return null;
+                int idx = Mathf.Clamp(star, 1, 5) + 1;
+                if (idx >= 0 && idx < l.Count) return l[idx];
+            }
+            catch { }
+            return null;
+        }
+
+        public static string RarityName(int star)
+        {
+            var r = Rarity(star);
+            return (r != null && !string.IsNullOrEmpty(r.rareName)) ? r.rareName : ("品质" + star);
+        }
+
+        public static Color RarityColor(int star)
+        {
+            var r = Rarity(star);
+            return r != null ? r.rareColor : Color.white;
+        }
+
+        public static void SetStar(HeroData hd, int star)
+        {
+            if (hd == null) return;
+            star = Mathf.Clamp(star, 1, 5);
+            if (hd.star == star) return;
+            hd.star = star;
+            hd.heroDetailDirty = true;
+            Recalc(hd);
+            // 图标颜色/详情由游戏自己的 Update 刷新
+            try
+            {
+                var rp = RePlayer.Instance;
+                if (rp != null) rp.SetAllHeroDetailDirty(true);
+            }
+            catch { }
+        }
+
+        // ---------------- 年龄/身高/体重 ----------------
+        public static void SetAge(HeroData hd, int v)
+        {
+            if (hd == null) return;
+            hd.age = Mathf.Clamp(v, 1, 120);
+            Recalc(hd);
+        }
+
+        public static void SetHeight(HeroData hd, int v)
+        {
+            if (hd == null) return;
+            int old = hd.height;
+            hd.height = Mathf.Clamp(v, 100, 250);
+            Recalc(hd);
+            // 体型：按高度系数比例缩放现有骨架，营地里 ×0.85 之类的既有缩放不会被破坏
+            float fOld = 1f + ((old / 170f) - 1f) * 0.5f;
+            float fNew = 1f + ((hd.height / 170f) - 1f) * 0.5f;
+            if (fOld <= 0.01f) fOld = 1f;
+            float ratio = fNew / fOld;
+            try
+            {
+                foreach (var hero in CharEditorPlugin.LiveHeroes())
+                {
+                    if (hero == null || hero.heroData != hd) continue;
+                    var tr = hero.transform;
+                    tr.localScale = tr.localScale * ratio;
+                }
+            }
+            catch { }
+        }
+
+        public static void SetWeight(HeroData hd, int v)
+        {
+            if (hd == null) return;
+            hd.weight = Mathf.Clamp(v, 20, 300);
+            Recalc(hd);
+        }
+
+        public static string AgeBonusText(HeroData hd)
+        {
+            try { return SpeText(hd.GetAgeSpeAdd()); } catch { return "?"; }
+        }
+
+        public static string HeightBonusText(HeroData hd)
+        {
+            try { return SpeText(hd.GetHeightSpeAdd()); } catch { return "?"; }
+        }
+
+        public static string WeightBonusText(HeroData hd)
+        {
+            try { return SpeText(hd.GetWeightSpeAdd()); } catch { return "?"; }
+        }
+    }
+
+    // ===================================================================== 插件 + UI
+    [BepInPlugin(GUID, NAME, VERSION)]
+    public class CharEditorPlugin : BaseUnityPlugin
+    {
+        public const string GUID = "com.aquaregia.hb2.chareditor";
+        public const string NAME = "HB2 Character Editor";
+        public const string VERSION = "0.2.0";
+
+        internal static ManualLogSource Log;
+        static ConfigEntry<bool> CfgVerbose;
+        static ConfigEntry<bool> CfgAllowEarlyTalent;
+        static ConfigEntry<bool> CfgGrantAttri;
+
+        ConfigEntry<KeyCode> CfgHotkey;
+
+        // UI 状态
+        bool _show;
+        Rect _win = new Rect(80, 40, 940, 680);
+        Vector2 _rosterScroll, _bodyScroll, _presetScroll, _talentScroll;
+        int _sel = -1;
+        int _tab;
+        string _presetName = "preset1";
+        List<HeroData> _roster = new List<HeroData>();
+        float _rosterTimer;
+        int _jobCursor = -1;
+
+        // 持久化
+        static readonly Dictionary<string, int> Wardrobe = new Dictionary<string, int>(StringComparer.Ordinal);
+        static string WardrobePath;
+        static string PresetDir;
+
+        static readonly Dictionary<Hero, int> AppliedSkin = new Dictionary<Hero, int>();
+
+        static readonly string[] TabNames = { "外貌", "属性", "天赋加成", "职业·天赋树" };
+
+        static readonly int[] MaxMale = { 28, 28, 28, 29, 29, 22, 20, 49 };
+        static readonly int[] MaxFemale = { 27, 27, 29, 30, 37, 0, 20, 43 };
+
+        // ================================================================ 生命周期
+        private void Awake()
+        {
+            Log = Logger;
+            CfgHotkey = Config.Bind("UI", "Hotkey", KeyCode.F7, "打开/关闭编辑器");
+            CfgVerbose = Config.Bind("Debug", "Verbose", false, "详细日志");
+            CfgAllowEarlyTalent = Config.Bind("Rules", "AllowEarlyTalent", false,
+                "允许在等级不足时提前选择天赋层（默认关闭，与游戏一致）");
+            CfgGrantAttri = Config.Bind("Rules", "GrantAttriOnLevelUp", true,
+                "用面板提升等级时，按游戏规则补发属性点（每级 +2）");
+
+            string root = Path.Combine(Paths.PluginPath, "HB2CharEditor");
+            Directory.CreateDirectory(root);
+            PresetDir = Path.Combine(root, "presets");
+            Directory.CreateDirectory(PresetDir);
+            WardrobePath = Path.Combine(root, "wardrobe.tsv");
+            LoadWardrobe();
+
+            Log.LogInfo($"=== {NAME} v{VERSION} ===  热键 {CfgHotkey.Value}  (左列队伍 / 三页签)");
+            Log.LogInfo($"服装记录: {WardrobePath} ({Wardrobe.Count})  预设: {PresetDir}");
+        }
+
+        private void OnDestroy() { AppliedSkin.Clear(); }
+
+        private void Update()
+        {
+            if (Input.GetKeyDown(CfgHotkey.Value))
+            {
+                _show = !_show;
+                if (_show) RefreshRoster();
+            }
+            _rosterTimer += Time.unscaledDeltaTime;
+            if (_rosterTimer >= 0.5f)
+            {
+                _rosterTimer = 0f;
+                RefreshRoster();
+                AutoApplyNewHeroes();
+            }
+        }
+
+        // ================================================================ 队伍
+        internal static List<Hero> LiveHeroes()
+        {
+            var res = new List<Hero>();
+            try
+            {
+                var arr = UnityEngine.Object.FindObjectsOfType<Hero>();
+                if (arr != null) res.AddRange(arr);
+            }
+            catch { }
+            return res;
+        }
+
+        private void RefreshRoster()
+        {
+            var list = new List<HeroData>();
+            var seen = new HashSet<HeroData>();
+            try
+            {
+                var rp = RePlayer.Instance;
+                if (rp != null && rp.PlayerData != null)
+                {
+                    AddList(rp.PlayerData.formation, list, seen);
+                    AddList(rp.PlayerData.heros, list, seen);
+                    AddList(rp.PlayerData.backup, list, seen);
+                }
+            }
+            catch (Exception e) { if (CfgVerbose.Value) Log.LogWarning("队伍枚举失败: " + e.Message); }
+            _roster = list;
+            if (_sel >= _roster.Count) _sel = _roster.Count - 1;
+            if (_sel < 0 && _roster.Count > 0) _sel = 0;
+        }
+
+        private static void AddList(List<HeroData> src, List<HeroData> dst, HashSet<HeroData> seen)
+        {
+            if (src == null) return;
+            foreach (var h in src) if (h != null && seen.Add(h)) dst.Add(h);
+        }
+
+        private void AutoApplyNewHeroes()
+        {
+            if (Wardrobe.Count == 0) return;
+            foreach (var hero in LiveHeroes())
+            {
+                if (hero == null || hero.heroData == null) continue;
+                int want = WardrobeIdFor(hero.heroData);
+                if (want < 0) continue;
+                int have;
+                if (AppliedSkin.TryGetValue(hero, out have) && have == want) continue;
+                ApplyOutfit(hero, hero.heroData);
+            }
+        }
+
+        // ================================================================ 服装
+        private static string SkinName(int id, int sex) => "skin" + id + (sex != 0 ? "f" : "");
+
+        private static string JobSkinName(HeroData hd)
+        {
+            string id = "0";
+            try
+            {
+                var jd = Scripts.Job(hd);
+                if (jd != null && !string.IsNullOrEmpty(jd.skinID)) id = jd.skinID;
+            }
+            catch { }
+            return "skin" + id + (hd != null && hd.sex != 0 ? "f" : "");
+        }
+
+        private static bool IsSkinValid(int id, int sex)
+        {
+            if (id < 0) return false;
+            try
+            {
+                foreach (var hero in LiveHeroes())
+                {
+                    var sa = hero != null ? hero.heroSkeleton : null;
+                    if (sa == null || sa.skeleton == null || sa.skeleton.Data == null) continue;
+                    return sa.skeleton.Data.FindSkin(SkinName(id, sex)) != null;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        internal static void ApplySkinFor(HeroData hd)
+        {
+            if (hd == null) return;
+            foreach (var hero in LiveHeroes())
+            {
+                if (hero == null || hero.heroData != hd) continue;
+                ApplyOutfitStatic(hero, hd);
+            }
+        }
+
+        private static void ApplyOutfitStatic(Hero hero, HeroData hd)
+        {
+            try
+            {
+                var sa = hero?.heroSkeleton;
+                if (sa == null) return;
+                var sk = sa.skeleton;
+                if (sk == null || sk.Data == null) return;
+                int id = WardrobeIdFor(hd);
+                string want = id < 0 ? JobSkinName(hd) : SkinName(id, hd.sex);
+                if (sk.Data.FindSkin(want) == null)
+                {
+                    if (id >= 0) Log?.LogWarning($"[Skin] {want} 不存在，回退职业装");
+                    want = JobSkinName(hd);
+                }
+                if (sk.Data.FindSkin(want) == null) return;
+                sk.SetSkin(want);
+                sk.SetSlotsToSetupPose();
+                AppliedSkin[hero] = id;
+            }
+            catch (Exception e) { Log?.LogError("[Skin] " + e.Message); }
+        }
+
+        private void ApplyOutfit(Hero hero, HeroData hd) => ApplyOutfitStatic(hero, hd);
+
+        // ================================================================ 衣柜
+        private static string WKey(HeroData hd) => (hd?.name ?? "?") + "|" + (hd?.jobName ?? "?");
+
+        private static int WardrobeIdFor(HeroData hd)
+        {
+            if (hd == null) return -1;
+            int v; return Wardrobe.TryGetValue(WKey(hd), out v) ? v : -1;
+        }
+
+        private void SetWardrobe(HeroData hd, int id)
+        {
+            if (hd == null) return;
+            string k = WKey(hd);
+            if (id < 0) Wardrobe.Remove(k); else Wardrobe[k] = id;
+            SaveWardrobe();
+            ApplySkinFor(hd);
+        }
+
+        private static void LoadWardrobe()
+        {
+            Wardrobe.Clear();
+            try
+            {
+                if (!File.Exists(WardrobePath)) return;
+                foreach (var line in File.ReadAllLines(WardrobePath))
+                {
+                    var p = line.Split('\t');
+                    int v;
+                    if (p.Length == 2 && int.TryParse(p[1], out v)) Wardrobe[p[0]] = v;
+                }
+            }
+            catch (Exception e) { Log?.LogWarning("读取衣柜失败: " + e.Message); }
+        }
+
+        private static void SaveWardrobe()
+        {
+            try
+            {
+                var lines = new List<string>();
+                foreach (var kv in Wardrobe) lines.Add(kv.Key + "\t" + kv.Value);
+                File.WriteAllLines(WardrobePath, lines.ToArray());
+            }
+            catch (Exception e) { Log?.LogWarning("保存衣柜失败: " + e.Message); }
+        }
+
+        // ================================================================ 预设
+        private PresetData Capture(HeroData hd) => new PresetData
+        {
+            name = string.IsNullOrWhiteSpace(_presetName) ? "preset" : _presetName.Trim(),
+            sex = hd.sex,
+            faceID = new List<int>(Scripts.FaceList(hd)),
+            skinId = WardrobeIdFor(hd)
+        };
+
+        private void ApplyPreset(HeroData hd, PresetData p)
+        {
+            if (hd == null || p == null) return;
+            hd.sex = p.sex;
+            var l = Scripts.FaceList(hd);
+            for (int i = 0; i < 8; i++) l[i] = (p.faceID != null && i < p.faceID.Count) ? p.faceID[i] : -1;
+            SetWardrobe(hd, p.skinId);
+            Scripts.Recalc(hd, true);
+        }
+
+        private void ExportPreset(HeroData hd)
+        {
+            try
+            {
+                var p = Capture(hd);
+                string safe = p.name;
+                foreach (char c in Path.GetInvalidFileNameChars()) safe = safe.Replace(c, '_');
+                string path = Path.Combine(PresetDir, safe + ".json");
+                File.WriteAllText(path, JsonUtility.ToJson(p, true));
+                Log.LogInfo("[Preset] 导出: " + path);
+            }
+            catch (Exception e) { Log.LogError("[Preset] 导出失败: " + e.Message); }
+        }
+
+        private void ImportPreset(HeroData hd, string file)
+        {
+            try
+            {
+                var p = JsonUtility.FromJson<PresetData>(File.ReadAllText(file));
+                if (p == null) return;
+                ApplyPreset(hd, p);
+            }
+            catch (Exception e) { Log.LogError("[Preset] 导入失败: " + e.Message); }
+        }
+
+        private static string[] PresetFiles()
+        {
+            try { return Directory.GetFiles(PresetDir, "*.json"); } catch { return new string[0]; }
+        }
+
+        // ================================================================ 面板
+        private void OnGUI()
+        {
+            if (!_show) return;
+            _win = GUILayout.Window(0x48423232, _win, DrawWindow, $"{NAME} v{VERSION}   [{CfgHotkey.Value}] 开关");
+        }
+
+        private void DrawWindow(int id)
+        {
+            GUILayout.BeginHorizontal();
+
+            // ---------- 左：队伍 ----------
+            GUILayout.BeginVertical(GUILayout.Width(210));
+            GUILayout.Label($"队伍成员 ({_roster.Count})");
+            _rosterScroll = GUILayout.BeginScrollView(_rosterScroll, GUILayout.ExpandHeight(true));
+            for (int i = 0; i < _roster.Count; i++)
+            {
+                var hd = _roster[i];
+                if (hd == null) continue;
+                string job = JobName(hd);
+                string label = $"{hd.name}  {job}  Lv{hd.lv}  {(hd.sex != 0 ? "女" : "男")}";
+                bool now = _sel == i;
+                if (GUILayout.Toggle(now, label, "Button") && !now) { _sel = i; _jobCursor = -1; }
+            }
+            GUILayout.EndScrollView();
+            if (GUILayout.Button("刷新全部")) { RefreshRoster(); foreach (var h in _roster) Scripts.Recalc(h); }
+            GUILayout.EndVertical();
+
+            // ---------- 右：页签 ----------
+            GUILayout.BeginVertical();
+            HeroData cur = (_sel >= 0 && _sel < _roster.Count) ? _roster[_sel] : null;
+
+            if (cur == null)
+            {
+                GUILayout.Label("← 先选一个队员（营地/战斗中都能改）");
+            }
+            else
+            {
+                GUILayout.Label($"当前修改：{cur.name} | {JobName(cur)} | Lv{cur.lv} | {(cur.sex != 0 ? "女" : "男")} | 年龄{cur.age} 身高{cur.height} 体重{cur.weight}");
+                _tab = GUILayout.Toolbar(_tab, TabNames);
+                _bodyScroll = GUILayout.BeginScrollView(_bodyScroll, GUILayout.ExpandHeight(true));
+
+                if (_tab == 0) DrawFaceTab(cur);
+                else if (_tab == 1) DrawAttriTab(cur);
+                else if (_tab == 2) DrawSpeTab(cur);
+                else DrawJobTalentTab(cur);
+
+                GUILayout.EndScrollView();
+            }
+            GUILayout.EndVertical();
+            GUILayout.EndHorizontal();
+
+            GUILayout.Label("提示：改动即时写入存档｜服装记在 HB2CharEditor\\wardrobe.tsv｜改职业会清空已选天赋并洗点（与游戏剧情转职一致）");
+            GUILayout.Space(2);
+            GUILayout.BeginHorizontal();
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button($"关闭面板  ({CfgHotkey.Value})", GUILayout.Width(150), GUILayout.Height(24))) _show = false;
+            GUILayout.FlexibleSpace();
+            GUILayout.EndHorizontal();
+            GUI.DragWindow(new Rect(0, 0, 10000, 22));
+        }
+
+        private static string JobName(HeroData hd)
+        {
+            try { var jd = Scripts.Job(hd); if (jd != null && !string.IsNullOrEmpty(jd.name)) return jd.name; } catch { }
+            return hd?.jobName ?? "?";
+        }
+
+        // ---------------------------------------------------------- 页签 0 外貌
+        private void DrawFaceTab(HeroData cur)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("性别", GUILayout.Width(50));
+            if (GUILayout.Button(cur.sex != 0 ? "女 ✓" : "女", GUILayout.Width(60))) { cur.sex = 1; SetWardrobe(cur, ClampSkin(WardrobeIdFor(cur), 1)); Scripts.Recalc(cur, true); }
+            if (GUILayout.Button(cur.sex == 0 ? "男 ✓" : "男", GUILayout.Width(60))) { cur.sex = 0; SetWardrobe(cur, ClampSkin(WardrobeIdFor(cur), 0)); Scripts.Recalc(cur, true); }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(4);
+            GUILayout.Label("—— 长相（-1 = 隐藏，循环：隐藏→1→…→上限→隐藏）——");
+            var parts = Scripts.PartNames();
+            var face = Scripts.FaceList(cur);
+            for (int i = 0; i < 8; i++)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(parts[i], GUILayout.Width(46));
+                int max = MaxIndex(cur.sex, i);
+                if (GUILayout.Button("◀", GUILayout.Width(28))) { face[i] = PrevValue(face[i], max); Scripts.Recalc(cur, true); }
+                GUILayout.Label(face[i] < 0 ? "隐藏" : face[i].ToString(), GUILayout.Width(52));
+                if (GUILayout.Button("▶", GUILayout.Width(28))) { face[i] = NextValue(face[i], max); Scripts.Recalc(cur, true); }
+                if (GUILayout.Button("隐藏", GUILayout.Width(46))) { face[i] = -1; Scripts.Recalc(cur, true); }
+                if (GUILayout.Button("随机", GUILayout.Width(46))) { face[i] = RandValue(cur.sex, i); Scripts.Recalc(cur, true); }
+                GUILayout.Label($"1~{max}", GUILayout.Width(52));
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("随机整张脸", GUILayout.Width(110)))
+            {
+                for (int i = 0; i < 8; i++) face[i] = (i == 5 && cur.sex != 0) ? -1 : RandValue(cur.sex, i);
+                Scripts.Recalc(cur, true);
+            }
+            if (GUILayout.Button("全部隐藏", GUILayout.Width(100))) { for (int i = 0; i < 8; i++) face[i] = -1; Scripts.Recalc(cur, true); }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(8);
+            GUILayout.Label("—— 服装（跨职业，不影响职业属性）——");
+            GUILayout.BeginHorizontal();
+            int wid = WardrobeIdFor(cur);
+            if (GUILayout.Button("◀", GUILayout.Width(28))) SetWardrobe(cur, StepSkin(cur, wid, -1));
+            GUILayout.Label(wid < 0 ? "跟随职业（默认）" : $"穿 [{wid}] {JobNameById(wid)}{(IsSkinValid(wid, cur.sex) ? "" : "（无此性别版）")}", GUILayout.Width(320));
+            if (GUILayout.Button("▶", GUILayout.Width(28))) SetWardrobe(cur, StepSkin(cur, wid, +1));
+            if (GUILayout.Button("恢复职业装", GUILayout.Width(100))) SetWardrobe(cur, -1);
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(8);
+            GUILayout.Label("—— 预设 ——");
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("名称", GUILayout.Width(40));
+            _presetName = GUILayout.TextField(_presetName ?? "preset1", GUILayout.Width(150));
+            if (GUILayout.Button("导出当前", GUILayout.Width(90))) ExportPreset(cur);
+            if (GUILayout.Button("套用到全队", GUILayout.Width(100)))
+            {
+                var snap = Capture(cur);
+                foreach (var hd in _roster) if (hd != null) ApplyPreset(hd, snap);
+            }
+            GUILayout.EndHorizontal();
+            _presetScroll = GUILayout.BeginScrollView(_presetScroll, GUILayout.Height(100));
+            var files = PresetFiles();
+            if (files.Length == 0) GUILayout.Label("（预设目录为空）");
+            foreach (var f in files)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(Path.GetFileNameWithoutExtension(f), GUILayout.Width(220));
+                if (GUILayout.Button("导入到当前", GUILayout.Width(100))) ImportPreset(cur, f);
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.EndScrollView();
+        }
+
+        // ---------------------------------------------------------- 页签 1 属性
+        private void DrawAttriTab(HeroData cur)
+        {
+            GUILayout.Label("—— 品质（星级）——");
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("品质", GUILayout.Width(46));
+            if (GUILayout.Button("◀", GUILayout.Width(28))) Scripts.SetStar(cur, cur.star - 1);
+            var oldc = GUI.color;
+            GUI.color = Scripts.RarityColor(cur.star);
+            GUILayout.Label($"{cur.star} 星  {Scripts.RarityName(cur.star)}", GUILayout.Width(160));
+            GUI.color = oldc;
+            if (GUILayout.Button("▶", GUILayout.Width(28))) Scripts.SetStar(cur, cur.star + 1);
+            for (int s = 1; s <= 5; s++)
+            {
+                if (GUILayout.Button($"{s}", GUILayout.Width(26))) Scripts.SetStar(cur, s);
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.Label("品质挂钩：开局基础属性点总数 · 开局角色天赋点数 · 图标颜色与品质名 · 角色价值(2^(星-1)倍) · 遣散返还。改已有角色的品质只影响后三项，不会重算已生成的属性/天赋。");
+
+            GUILayout.Space(6);
+            GUILayout.Label("—— 年龄 / 身高 / 体重（改完自动重算，身高还会改变体型大小）——");
+
+            // 年龄
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("年龄", GUILayout.Width(46));
+            if (GUILayout.Button("-10", GUILayout.Width(40))) Scripts.SetAge(cur, cur.age - 10);
+            if (GUILayout.Button("-1", GUILayout.Width(32))) Scripts.SetAge(cur, cur.age - 1);
+            GUILayout.Label(cur.age.ToString(), GUILayout.Width(46));
+            if (GUILayout.Button("+1", GUILayout.Width(32))) Scripts.SetAge(cur, cur.age + 1);
+            if (GUILayout.Button("+10", GUILayout.Width(40))) Scripts.SetAge(cur, cur.age + 10);
+            GUILayout.Label("加成: " + Scripts.AgeBonusText(cur), GUILayout.Width(220));
+            GUILayout.EndHorizontal();
+
+            // 身高
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("身高", GUILayout.Width(46));
+            if (GUILayout.Button("-10", GUILayout.Width(40))) Scripts.SetHeight(cur, cur.height - 10);
+            if (GUILayout.Button("-1", GUILayout.Width(32))) Scripts.SetHeight(cur, cur.height - 1);
+            GUILayout.Label(cur.height.ToString(), GUILayout.Width(46));
+            if (GUILayout.Button("+1", GUILayout.Width(32))) Scripts.SetHeight(cur, cur.height + 1);
+            if (GUILayout.Button("+10", GUILayout.Width(40))) Scripts.SetHeight(cur, cur.height + 10);
+            GUILayout.Label("加成: " + Scripts.HeightBonusText(cur), GUILayout.Width(220));
+            GUILayout.EndHorizontal();
+
+            // 体重
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("体重", GUILayout.Width(46));
+            if (GUILayout.Button("-10", GUILayout.Width(40))) Scripts.SetWeight(cur, cur.weight - 10);
+            if (GUILayout.Button("-1", GUILayout.Width(32))) Scripts.SetWeight(cur, cur.weight - 1);
+            GUILayout.Label(cur.weight.ToString(), GUILayout.Width(46));
+            if (GUILayout.Button("+1", GUILayout.Width(32))) Scripts.SetWeight(cur, cur.weight + 1);
+            if (GUILayout.Button("+10", GUILayout.Width(40))) Scripts.SetWeight(cur, cur.weight + 10);
+            GUILayout.Label("加成: " + Scripts.WeightBonusText(cur), GUILayout.Width(220));
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(8);
+            GUILayout.Label("—— 基础属性（每项最少 1）——");
+            var names = Scripts.AttriNames();
+            var baseA = Scripts.BaseAttri(cur);
+            for (int i = 0; i < 5; i++)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(names[i], GUILayout.Width(50));
+                if (GUILayout.Button("-", GUILayout.Width(26))) { baseA[i] = Mathf.Clamp(baseA[i] - 1, 1, 999); Scripts.Recalc(cur); }
+                GUILayout.Label(baseA[i].ToString(), GUILayout.Width(44));
+                if (GUILayout.Button("+", GUILayout.Width(26))) { baseA[i] = Mathf.Clamp(baseA[i] + 1, 1, 999); Scripts.Recalc(cur); }
+                if (GUILayout.Button("+5", GUILayout.Width(34))) { baseA[i] = Mathf.Clamp(baseA[i] + 5, 1, 999); Scripts.Recalc(cur); }
+                int total = (cur.totalAttri != null && i < cur.totalAttri.Count) ? cur.totalAttri[i] : 0;
+                GUILayout.Label($"→ 最终 {total}", GUILayout.Width(90));
+                GUILayout.EndHorizontal();
+            }
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("未分配点数", GUILayout.Width(90));
+            if (GUILayout.Button("-", GUILayout.Width(26))) { cur.leftAttri = Mathf.Max(0, cur.leftAttri - 1); Scripts.Recalc(cur); }
+            GUILayout.Label(cur.leftAttri.ToString(), GUILayout.Width(50));
+            if (GUILayout.Button("+", GUILayout.Width(26))) { cur.leftAttri += 1; Scripts.Recalc(cur); }
+            if (GUILayout.Button("+10", GUILayout.Width(40))) { cur.leftAttri += 10; Scripts.Recalc(cur); }
+            GUILayout.Label($"(总计 {cur.CountAllBaseAttri()} 点)", GUILayout.Width(150));
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("洗点（全部退回未分配）", GUILayout.Width(180))) { cur.ResetAllAttri(); Scripts.Recalc(cur); }
+            if (GUILayout.Button("全属性 +5", GUILayout.Width(100)))
+            {
+                for (int i = 0; i < 5; i++) baseA[i] = Mathf.Clamp(baseA[i] + 5, 1, 999);
+                Scripts.Recalc(cur);
+            }
+            if (GUILayout.Button("全属性设为 20", GUILayout.Width(120))) { for (int i = 0; i < 5; i++) baseA[i] = 20; Scripts.Recalc(cur); }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(8);
+            GUILayout.Label("—— 派生属性（实时）——");
+            GUILayout.Label($"生命上限 {cur.maxhp:0.#}   实际 {cur.realmaxhp:0.#}   当前 {cur.hp:0.#}    士气 {cur.morale:0.#}/{cur.maxMorale:0.#}");
+            GUILayout.Label($"伤害 {cur.minDam:0.#}~{cur.maxDam:0.#}   攻击力 {cur.attackPower:0.#}   护甲 {cur.def:0.#}   反甲 {cur.antiDef:0.#}");
+            GUILayout.Label($"命中 {cur.acc:0.#}   闪避 {cur.evade:0.#}   暴击 {cur.critRate:0.##}% / 暴伤 {cur.critDam:0.##}%   格挡 {cur.blockRate:0.##}%");
+            GUILayout.Label($"速度 {cur.speed:0.##}   经验率 {cur.expRate:0.##}%   医疗 {cur.medRate:0.##}%   补给开销 {cur.supplyCost:0.#}");
+        }
+
+        // ---------------------------------------------------------- 页签 2 天赋加成
+        private bool _showAllSpe;
+
+        private void DrawSpeTab(HeroData cur)
+        {
+            GUILayout.Label("—— 角色天赋加成（就是游戏里角色面板的「天赋」页）——");
+            GUILayout.Label("这里汇总了三种来源：开局 roll 的角色天赋 + 职业天赋树 + 事件奖励（读书/药水/特训等）。");
+            GUILayout.Label($"当前非零项 {Scripts.SpeNonZero(cur)} / {Scripts.SpeCount()} 项。改「点数」即可，右侧是游戏自己的文案。");
+
+            GUILayout.BeginHorizontal();
+            _showAllSpe = GUILayout.Toggle(_showAllSpe, "显示全部 26 项（可用于新增条目）", GUILayout.Width(260));
+            if (GUILayout.Button("清零全部加成", GUILayout.Width(130))) Scripts.ClearAllSpe(cur);
+            GUILayout.Label("⚠ 清零会同时清掉职业天赋与事件奖励", GUILayout.Width(280));
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(4);
+            int count = Scripts.SpeCount();
+            for (int i = 0; i < count; i++)
+            {
+                float v = Scripts.SpeGet(cur, i);
+                bool nz = Math.Abs(v) > 0.0001f;
+                if (!nz && !_showAllSpe) continue;
+
+                GUILayout.BeginHorizontal();
+                var old = GUI.color;
+                if (!nz) GUI.color = new Color(0.62f, 0.62f, 0.62f);
+                GUILayout.Label($"{i,2}. {Scripts.SpeName(i)}", GUILayout.Width(120));
+                if (GUILayout.Button("-", GUILayout.Width(24))) Scripts.SpeSet(cur, i, v - 1f);
+                GUILayout.Label(v.ToString("0.##"), GUILayout.Width(50));
+                if (GUILayout.Button("+", GUILayout.Width(24))) Scripts.SpeSet(cur, i, v + 1f);
+                if (GUILayout.Button("+5", GUILayout.Width(34))) Scripts.SpeSet(cur, i, v + 5f);
+                if (GUILayout.Button("清零", GUILayout.Width(46))) Scripts.SpeSet(cur, i, 0f);
+                GUI.color = old;
+                GUILayout.Label("→ " + Scripts.SpeLine(cur, i), GUILayout.Width(240));
+                GUILayout.EndHorizontal();
+            }
+
+            GUILayout.Space(6);
+            GUILayout.Label("说明：中间的数字是游戏内部的「点数」，右侧文案 = 点数 × 该类型的换算系数（百分比类会显示 %）。");
+        }
+
+        // ---------------------------------------------------------- 页签 3 职业·天赋树
+        private void DrawJobTalentTab(HeroData cur)
+        {
+            GUILayout.Label("—— 等级（升级会补发属性点、并按门槛解锁技能）——");
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Lv", GUILayout.Width(24));
+            if (GUILayout.Button("-10", GUILayout.Width(40))) Scripts.SetLevel(cur, cur.lv - 10, CfgGrantAttri.Value);
+            if (GUILayout.Button("-1", GUILayout.Width(32))) Scripts.SetLevel(cur, cur.lv - 1, CfgGrantAttri.Value);
+            GUILayout.Label($"{cur.lv} / {Scripts.MaxLevel()}", GUILayout.Width(80));
+            if (GUILayout.Button("+1", GUILayout.Width(32))) Scripts.SetLevel(cur, cur.lv + 1, CfgGrantAttri.Value);
+            if (GUILayout.Button("+10", GUILayout.Width(40))) Scripts.SetLevel(cur, cur.lv + 10, CfgGrantAttri.Value);
+            if (GUILayout.Button("满级", GUILayout.Width(56))) Scripts.SetLevel(cur, Scripts.MaxLevel(), CfgGrantAttri.Value);
+            GUILayout.Label($"经验 {cur.exp:0}/{cur.maxExp:0}", GUILayout.Width(150));
+            GUILayout.Label(CfgGrantAttri.Value ? "（升级补发属性点）" : "（不补发属性点）", GUILayout.Width(160));
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6);
+            GUILayout.Label("—— 职业（切换会：清空已选天赋 → 洗点 → 换技能，与游戏剧情转职一致）——");
+            GUILayout.BeginHorizontal();
+            int curId = CurrentJobId(cur);
+            if (_jobCursor < 0) _jobCursor = curId;
+            if (GUILayout.Button("◀", GUILayout.Width(30))) _jobCursor = StepJob(_jobCursor, -1);
+            GUILayout.Label($"[{_jobCursor}] {JobNameById(_jobCursor)}", GUILayout.Width(260));
+            if (GUILayout.Button("▶", GUILayout.Width(30))) _jobCursor = StepJob(_jobCursor, +1);
+            if (GUILayout.Button("应用此职业", GUILayout.Width(110)))
+            {
+                if (Scripts.ChangeJob(cur, _jobCursor)) Log.LogInfo($"[Job] {cur.name} → {JobNameById(_jobCursor)}");
+            }
+            if (GUILayout.Button("重置为当前", GUILayout.Width(90))) _jobCursor = curId;
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(4);
+            GUILayout.Label("—— 主动技能（解锁门槛来自游戏常量 GlobalData.UnlockSkillLv）——");
+            var unlock = Scripts.UnlockSkillLv();
+            int slots = cur.skillLevel != null ? cur.skillLevel.Count : 0;
+            for (int i = 0; i < Mathf.Max(3, slots); i++)
+            {
+                string sname = (cur.skillData != null && i < cur.skillData.Count && cur.skillData[i] != null) ? cur.skillData[i].name : "（空）";
+                int need = i < unlock.Length ? unlock[i] : 0;
+                int lv = (cur.skillLevel != null && i < cur.skillLevel.Count) ? cur.skillLevel[i] : -1;
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"技能{i + 1}: {sname}  需 Lv{need}  等级 {(lv < 0 ? "未解锁" : lv.ToString())}", GUILayout.Width(340));
+                if (GUILayout.Button("-", GUILayout.Width(26)))
+                {
+                    if (cur.skillLevel != null && i < cur.skillLevel.Count && cur.skillLevel[i] > 0) { cur.skillLevel[i]--; Scripts.Recalc(cur); }
+                }
+                if (GUILayout.Button("+", GUILayout.Width(26)))
+                {
+                    if (cur.skillLevel != null && i < cur.skillLevel.Count)
+                    {
+                        if (cur.skillLevel[i] < 0) cur.skillLevel[i] = 0; else cur.skillLevel[i]++;
+                        Scripts.Recalc(cur);
+                    }
+                }
+                GUILayout.EndHorizontal();
+            }
+
+            GUILayout.Space(6);
+            GUILayout.Label("—— 天赋树（每层需 Lv5×层数；★ = 已选）——");
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("清空全部天赋（差值回滚）", GUILayout.Width(200))) Scripts.ClearTalents(cur);
+            GUILayout.Label($"已选 {Scripts.TalentsChosen(cur)} 层 / 共 {(JobOf(cur)?.talent?.Count ?? 0)} 层", GUILayout.Width(200));
+            GUILayout.Label(CfgAllowEarlyTalent.Value ? "（允许提前选）" : "（按等级解锁）", GUILayout.Width(140));
+            GUILayout.EndHorizontal();
+
+            _talentScroll = GUILayout.BeginScrollView(_talentScroll, GUILayout.Height(260));
+            var jd = JobOf(cur);
+            if (jd?.talent != null)
+            {
+                int chosen = Scripts.TalentsChosen(cur);
+                for (int t = 0; t < jd.talent.Count; t++)
+                {
+                    var tier = jd.talent[t];
+                    if (tier?.talentChoice == null) continue;
+                    int needLv = (t + 1) * 5;
+                    bool unlocked = cur.lv >= needLv;
+                    bool isChosen = t < chosen;
+                    int curChoice = isChosen ? cur.talentAdded[t] : -1;
+
+                    GUILayout.BeginHorizontal();
+                    string state = isChosen ? $"★ 已选[{curChoice}]" : (unlocked ? "可选取" : "未解锁");
+                    GUILayout.Label($"第{t + 1}层 (Lv{needLv})  {state}", GUILayout.Width(160));
+                    for (int c = 0; c < tier.talentChoice.Count; c++)
+                    {
+                        bool sel = isChosen && curChoice == c;
+                        bool can = isChosen || (t == chosen && (unlocked || CfgAllowEarlyTalent.Value));
+                        string txt = (sel ? "★ " : "") + Scripts.SpeText(tier.talentChoice[c]);
+                        if (!can)
+                        {
+                            var old = GUI.color;
+                            GUI.color = new Color(0.6f, 0.6f, 0.6f);
+                            GUILayout.Button(txt, GUILayout.Width(210));
+                            GUI.color = old;
+                        }
+                        else if (GUILayout.Button(txt, GUILayout.Width(210)) && !sel)
+                        {
+                            Scripts.SelectTalent(cur, t, c);
+                        }
+                    }
+                    GUILayout.EndHorizontal();
+                }
+            }
+            GUILayout.EndScrollView();
+
+            GUILayout.Space(4);
+            string leader = "（无）";
+            try { if (jd?.leaderSkill != null && !string.IsNullOrEmpty(jd.leaderSkill.name)) leader = jd.leaderSkill.name; } catch { }
+            GUILayout.Label($"队长技能: {leader}    职业天赋加成合计: {Scripts.SpeText(cur.baseSpeAddData)}");
+        }
+        // ================================================================ 小工具
+        private static JobData JobOf(HeroData hd) => Scripts.Job(hd);
+
+        private static int CurrentJobId(HeroData hd)
+        {
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                if (gd != null)
+                {
+                    var jd = gd.GetJobData(hd.jobName);
+                    if (jd != null) { int v; if (int.TryParse(jd.id, out v)) return v; }
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        private static int StepJob(int cur, int dir)
+        {
+            for (int k = 1; k <= 52; k++)
+            {
+                int nid = cur + dir * k;
+                if (nid < 0) nid += 51;
+                if (nid > 50) nid -= 51;
+                if (JobById(nid) != null) return nid;
+            }
+            return cur;
+        }
+
+        private static JobData JobById(int id) => Scripts.JobById(id);
+
+        private static string JobNameById(int id)
+        {
+            var jd = JobById(id);
+            return jd != null && !string.IsNullOrEmpty(jd.name) ? jd.name : "未知";
+        }
+
+        private static int ClampSkin(int id, int sex) => id < 0 ? -1 : (IsSkinValid(id, sex) ? id : -1);
+
+        private static int MaxIndex(int sex, int i)
+        {
+            var arr = sex != 0 ? MaxFemale : MaxMale;
+            if (i < 0 || i >= arr.Length) return 1;
+            return Math.Max(arr[i], 1);
+        }
+
+        // 循环： -1 -> 1 -> ... -> max -> -1
+        private static int NextValue(int cur, int max)
+        {
+            if (max <= 1) return -1;
+            if (cur < 0) return 1;
+            if (cur >= max) return -1;
+            return cur + 1;
+        }
+
+        private static int PrevValue(int cur, int max)
+        {
+            if (max <= 1) return -1;
+            if (cur < 0) return max;
+            if (cur <= 1) return -1;
+            return cur - 1;
+        }
+
+        private static int RandValue(int sex, int i)
+        {
+            int max = MaxIndex(sex, i);
+            return max <= 1 ? -1 : UnityEngine.Random.Range(1, max + 1);
+        }
+
+        private int StepSkin(HeroData hd, int cur, int dir)
+        {
+            int start = cur < 0 ? (dir > 0 ? -1 : 51) : cur;
+            for (int k = 1; k <= 52; k++)
+            {
+                int nid = start + dir * k;
+                if (nid < -1) return -1;
+                if (nid > 50) return -1;
+                if (nid < 0) return nid;
+                if (IsSkinValid(nid, hd.sex)) return nid;
+            }
+            return -1;
+        }
+    }
+}
