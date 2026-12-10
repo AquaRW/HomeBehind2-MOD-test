@@ -26,7 +26,14 @@
 //   HeroSpeAddDataBase.showPercent = true  → 显示 = 存储 × 100（带 %）
 //   showPercent = false                    → 显示 = 存储
 //
+// 词条编辑模型（v1.2.0 起统一为「点数」）：
+//   实际存储值 = 点数 × heroSpeDataBase[类型].speValue
+//   原版每条词条恰好 5 点（ManageSpeBuffByValue 把每条压到 5 点），
+//   所以用 5 点造出来的就是游戏里本来可能滚出的数值，不会造出超模装备。
+//   两道上限：条数 ≤ RareData.maxSpeNum；总点数 ≤ RareData.pointMax（StrictPoints 开关，默认开）。
+//
 // 备注：武器在本作里没有制作途径（武器生成器只被掉落/商店/敌人使用），所以只处理护甲与饰品。
+//       武器词条编辑在另一个 mod：HB2WeaponEditor。
 
 using System;
 using System.Collections.Generic;
@@ -44,7 +51,9 @@ namespace HB2CraftEditor
     public class AffixPick
     {
         public int type;         // HeroSpeAddDataType 索引 0~25
-        public float display;    // 显示值（百分比类 = 百分数，如 6 表示 +6%）
+        public int points = 5;   // 点数：实际存储值 = 点数 × heroSpeDataBase[type].speValue
+                                 // 原版每条词条恰好 5 点，所以默认 5 造出来的就是原版可能存在的数值
+        public float display;    // 【旧格式】v1.1.0 及以前按显示值保存，载入时自动换算成点数
     }
 
     [Serializable]
@@ -60,7 +69,7 @@ namespace HB2CraftEditor
     {
         public const string GUID = "com.aquaregia.hb2.crafteditor";
         public const string NAME = "HB2 Craft Editor";
-        public const string VERSION = "1.1.0";
+        public const string VERSION = "1.2.0";
 
         internal static ManualLogSource Log;
 
@@ -75,6 +84,8 @@ namespace HB2CraftEditor
         internal static ConfigEntry<int> CfgDecoRareLv;
         // 饰品产出类型（-1 = 随机）
         internal static ConfigEntry<int> CfgDecoType;
+        // 严格点数（总点数不得超过品质的原版上限）
+        internal static ConfigEntry<bool> CfgStrictPoints;
 
         // ---------------- 方案 ----------------
         internal static readonly List<AffixPick> Picks = new List<AffixPick>();      // 装备（护甲）
@@ -83,6 +94,9 @@ namespace HB2CraftEditor
 
         // ---------------- 制作上下文 ----------------
         internal static bool InCraft;
+
+        // 最近一次词条应用结果（面板显示用）
+        internal static string LastNote = "";
 
         // 材料倍率原始值（用于关掉开关时还原）
         static float _origCostRate = -1f;
@@ -93,11 +107,11 @@ namespace HB2CraftEditor
         bool _show;
         Rect _win = new Rect(150, 60, 660, 640);
         int _page;                       // 0 = 装备制作, 1 = 饰品制作
-        int _sel = -1;
+        int _pickerRow = -1;             // 正在选类型的那一行
         bool _typePickerOpen;
         Vector2 _typeScroll, _pickScroll;
-        string _input = "";
-        int _appliedCount;
+        int _step = 1;                   // 点数步进
+        internal static int AppliedCount;   // 本次会话成功应用方案的次数
 
         private void Awake()
         {
@@ -121,6 +135,8 @@ namespace HB2CraftEditor
                 "饰品品质强制：-1 = 随机（原生）；2~6 = 强制该品质（原版本身钳在 2~6）");
             CfgDecoType = Config.Bind("Quality", "DecorationForceType", -1,
                 "饰品产出类型：-1 = 随机（原生，只会出前 4 种）；0=挂坠 1=手表 2=水壶 3=书籍");
+            CfgStrictPoints = Config.Bind("Craft", "StrictPoints", true,
+                "严格点数：每条词条 ≤5 点、总点数 ≤ 该品质的 pointMax、条数 ≤ maxSpeNum —— 保证造出来的数值在游戏原版可滚动范围内；关掉可自由设置（会造出原版不存在的装备）");
 
             string root = Path.Combine(Paths.PluginPath, "HB2CraftEditor");
             Directory.CreateDirectory(root);
@@ -221,15 +237,59 @@ namespace HB2CraftEditor
 
                 int rareLv = armor != null ? armor.rareLv : deco.rareLv;
                 int cap = MaxAffixCount(rareLv);
+                int limit = PointBudget(rareLv);      // 严格模式下的「净额」预算（绝对值上限）
+                int wantTotal = TotalPoints(picks);
+
+                // 原版硬约束（严格模式）：
+                //   ① 每条词条 |点数| ≤ 5   —— ManageSpeBuffByValue 把每条压到恰好 5 点
+                //   ② 条数 ≤ RareData.maxSpeNum
+                //   ③ 净额 |Σ点数| ≤ PointBudget —— 正向品质 = pointMax，负向品质 = |pointMin|
+                // 注意 ③ 校验的是「代数和」，所以可以用负词条去换预算：
+                //   +5 +5 +5 +5 −5 −5 = 10，净额仍等于完美品质的 10 点，但拿到了 4 条想要的属性。
+                if (CfgStrictPoints.Value && limit <= 0)
+                {
+                    LastNote = $"[跳过]「{RareNameOf(rareLv)}」品质的词条预算为 {MinPoints(rareLv)}~{MaxPoints(rareLv)}，没有可用预算，本次用游戏随机词条";
+                    Log?.LogInfo("[Affix] " + LastNote);
+                    return;
+                }
 
                 var neu = new HeroSpeAddData();
                 int applied = 0;
+                int acc = 0;              // 已写入的净点数（可正可负）
+                int clampNote = 0;
+                int skipNote = 0;
+
                 foreach (var p in picks)
                 {
-                    if (applied >= cap) break;         // 条数上限按原版品质限制
+                    if (applied >= cap) break;             // 条数上限
                     if (p == null || p.type < 0) continue;
-                    float raw = DisplayToRaw(p.type, p.display);
-                    SetRaw(neu, p.type, raw);
+
+                    int pts = p.points;
+                    if (pts == 0) { skipNote++; continue; }  // 0 点不占位置
+
+                    if (CfgStrictPoints.Value)
+                    {
+                        // 单条绝对值上限 5
+                        int abs = Math.Abs(pts);
+                        if (abs > 5) { abs = 5; clampNote++; }
+                        int sign = pts > 0 ? 1 : -1;
+
+                        // 按方向裁剪到剩余净额
+                        if (Math.Abs(acc + sign * abs) > limit)
+                        {
+                            int room = sign > 0 ? (limit - acc) : (limit + acc);
+                            if (room <= 0) { skipNote++; continue; }
+                            if (abs > room) { abs = room; clampNote++; }
+                        }
+                        if (abs <= 0) { skipNote++; continue; }
+                        pts = sign * abs;
+                    }
+
+                    float raw = PointsToRaw(p.type, pts);
+                    if (neu.heroSpeAddData == null) neu.heroSpeAddData = new List<float>();
+                    while (neu.heroSpeAddData.Count <= p.type) neu.heroSpeAddData.Add(0f);
+                    neu.heroSpeAddData[p.type] = neu.heroSpeAddData[p.type] + raw;   // 同类型叠加，与原版一致
+                    acc += pts;
                     applied++;
                 }
                 if (applied == 0) return;
@@ -241,7 +301,7 @@ namespace HB2CraftEditor
                 try
                 {
                     var gd = ReGameController.Instance;
-                if (gd != null) item.speName = gd.GenerateEquiSpeName(neu);
+                    if (gd != null) item.speName = gd.GenerateEquiSpeName(neu);
                 }
                 catch (Exception e) { Log?.LogWarning("[Affix] 重建词条文本失败: " + e.Message); }
 
@@ -249,10 +309,54 @@ namespace HB2CraftEditor
                 try { if (armor != null) armor.GenerateDef(); }
                 catch (Exception e) { Log?.LogWarning("[Affix] GenerateDef 失败: " + e.Message); }
 
+                string capPart = CfgStrictPoints.Value
+                    ? $"（严格：单条|点数|≤5、净额|{acc}|≤{limit}、条数 {applied}≤{cap}）"
+                    : "（非严格：未限制）";
+                if (clampNote > 0 || skipNote > 0)
+                    LastNote = $"已应用 {applied} 条 / 净点数 {acc}（方案想写 {wantTotal}；裁剪 {clampNote} 处、跳过 {skipNote} 处）到「{item.name}」{capPart}";
+                else
+                    LastNote = $"已应用 {applied} 条 / 净点数 {acc} 到「{item.name}」{capPart}";
+                AppliedCount++;
                 if (CfgVerbose.Value)
-                    Log?.LogInfo($"[Affix] {item.name} rareLv={rareLv} 应用 {applied}/{Picks.Count} 条（上限 {cap}）");
+                    Log?.LogInfo($"[Affix] {item.name} rareLv={rareLv} 应用 {applied}/{picks.Count} 条，净点数 {acc}（原方案 {wantTotal}），净额上限 {limit}，条数上限 {cap}");
             }
             catch (Exception e) { Log?.LogError("[Affix] " + e.Message); }
+        }
+
+        /// 严格模式下的净额预算（绝对值上限）：
+        ///   正向品质（pointMax ≥ 0）→ pointMax，例如 完美 = 10
+        ///   负向品质（pointMax &lt; 0）→ |pointMin|，例如 损坏 = 8
+        internal static int PointBudget(int rareLv)
+        {
+            int pmax = MaxPoints(rareLv);
+            if (pmax >= 0) return pmax;
+            return Math.Abs(MinPoints(rareLv));
+        }
+
+        /// 该品质的原版词条总点数上限（RareData.pointMax；低品质是负数，因为词条本身是负面效果）
+        internal static int MaxPoints(int rareLv)
+        {
+            try
+            {
+                var list = ReGameController.Instance?.rareData;
+                if (list != null && rareLv >= 0 && rareLv < list.Count && list[rareLv] != null)
+                    return list[rareLv].pointMax;
+            }
+            catch { }
+            return 10;
+        }
+
+        /// 该品质的原版词条总点数下限
+        internal static int MinPoints(int rareLv)
+        {
+            try
+            {
+                var list = ReGameController.Instance?.rareData;
+                if (list != null && rareLv >= 0 && rareLv < list.Count && list[rareLv] != null)
+                    return list[rareLv].pointMin;
+            }
+            catch { }
+            return 0;
         }
 
         internal static int MaxAffixCount(int rareLv)
@@ -303,6 +407,37 @@ namespace HB2CraftEditor
             return false;
         }
 
+        /// 每点对应的存储值（原版词条每条恰好 5 点，所以 5 × 此值 = 一条的标准数值）
+        internal static float SpeValue(int type)
+        {
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                var b = gd?.heroSpeDataBase;
+                if (b != null && type >= 0 && type < b.Count && b[type] != null) return b[type].speValue;
+            }
+            catch { }
+            return 0f;
+        }
+
+        /// 点数 → 实际存储值
+        internal static float PointsToRaw(int type, int points) => points * SpeValue(type);
+
+        /// 实际存储值 → 显示文本（百分比类 ×100 并带 %）
+        internal static string RawToDisplayText(int type, float raw)
+        {
+            bool pct = IsPercent(type);
+            float v = pct ? raw * 100f : raw;
+            if (Math.Abs(v) < 1e-6f) return pct ? "0%" : "0";
+            return v.ToString(pct ? "+0.##;-0.##;0" : "+0.###;-0.###;0") + (pct ? "%" : "");
+        }
+
+        internal static string PickText(AffixPick p)
+        {
+            if (p == null) return "（空）";
+            return $"{TypeName(p.type)} 点数{p.points} = {RawToDisplayText(p.type, PointsToRaw(p.type, p.points))}";
+        }
+
         internal static string TypeName(int type)
         {
             try
@@ -331,11 +466,15 @@ namespace HB2CraftEditor
         internal static float DisplayToRaw(int type, float display)
             => IsPercent(type) ? display / 100f : display;
 
-        internal static string DisplayText(int type, float display)
+        /// 旧格式（显示值）→ 点数。字典没加载完时返回 0 表示无法换算。保留正负号。
+        internal static int DisplayToPoints(int type, float display)
         {
-            bool pct = IsPercent(type);
-            if (Math.Abs(display) < 1e-9f) return pct ? "0%" : "0";
-            return display.ToString(pct ? "+0.##;-0.##;0" : "+0.###;-0.###;0") + (pct ? "%" : "");
+            float sv = SpeValue(type);
+            if (Math.Abs(sv) < 1e-9f) return 0;
+            float raw = DisplayToRaw(type, display);
+            int pts = Mathf.RoundToInt(raw / sv);
+            if (pts == 0) pts = raw > 0f ? 1 : -1;      // 0 不是合法点数
+            return Mathf.Clamp(pts, -99, 99);
         }
 
         static void SetRaw(HeroSpeAddData data, int type, float raw)
@@ -356,23 +495,54 @@ namespace HB2CraftEditor
                 var p = JsonUtility.FromJson<AffixPreset>(File.ReadAllText(PresetPath));
                 if (p?.picks != null) Picks.AddRange(p.picks);
                 if (p?.decoPicks != null) DecoPicks.AddRange(p.decoPicks);
-                Log.LogInfo($"[Preset] 载入词条方案：装备 {Picks.Count} 条 / 饰品 {DecoPicks.Count} 条");
+                MigrateLegacy(Picks);
+                MigrateLegacy(DecoPicks);
+                Log.LogInfo($"[Preset] 载入词条方案：装备 {Picks.Count} 条 / 饰品 {DecoPicks.Count} 条（点数模式）");
             }
             catch (Exception e) { Log?.LogWarning("[Preset] 载入失败: " + e.Message); }
+        }
+
+        /// v1.1.0 及以前的方案按「显示值」保存，这里换算成点数（保留正负号）。
+        private static void MigrateLegacy(List<AffixPick> picks)
+        {
+            foreach (var p in picks)
+            {
+                if (p == null) continue;
+                if (Math.Abs(p.display) > 1e-9f)
+                {
+                    int pts = DisplayToPoints(p.type, p.display);
+                    p.points = pts != 0 ? pts : 5;
+                    p.display = 0f;
+                }
+                else if (p.points == 0)
+                {
+                    p.points = 5;                       // 异常兜底（0 不是合法点数）
+                }
+            }
         }
 
         private static void SavePreset()
         {
             try
             {
-                var p = new AffixPreset
+                foreach (var p in Picks) if (p != null) p.display = 0f;
+                foreach (var p in DecoPicks) if (p != null) p.display = 0f;
+                var p2 = new AffixPreset
                 {
                     picks = new List<AffixPick>(Picks),
                     decoPicks = new List<AffixPick>(DecoPicks)
                 };
-                File.WriteAllText(PresetPath, JsonUtility.ToJson(p, true));
+                File.WriteAllText(PresetPath, JsonUtility.ToJson(p2, true));
             }
             catch (Exception e) { Log?.LogWarning("[Preset] 保存失败: " + e.Message); }
+        }
+
+        /// 方案总点数
+        internal static int TotalPoints(List<AffixPick> picks)
+        {
+            int sum = 0;
+            foreach (var p in picks) if (p != null && p.type >= 0) sum += p.points;
+            return sum;
         }
 
         // ====================================================== UI
@@ -410,14 +580,15 @@ namespace HB2CraftEditor
 
             GUILayout.Space(6);
             int newPage = GUILayout.Toolbar(_page, new[] { "装备制作", "饰品制作" });
-            if (newPage != _page) { _page = newPage; _sel = -1; _input = ""; _typePickerOpen = false; }
+            if (newPage != _page) { _page = newPage; _pickerRow = -1; _typePickerOpen = false; }
             GUILayout.Space(2);
 
             if (_page == 0) DrawEquipPage();
             else DrawDecoPage();
 
             GUILayout.Space(6);
-            GUILayout.Label($"本次会话已按方案制作 {_appliedCount} 件    方案文件：{PresetPath}");
+            GUILayout.Label($"本次会话已按方案制作 {AppliedCount} 件    方案文件：{PresetPath}");
+            if (!string.IsNullOrEmpty(LastNote)) GUILayout.Label(LastNote);
             GUILayout.Space(2);
             GUILayout.BeginHorizontal();
             GUILayout.FlexibleSpace();
@@ -486,86 +657,92 @@ namespace HB2CraftEditor
             GUILayout.Label("—— " + title + " ——");
 
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button(_typePickerOpen ? "关闭类型列表 ▲" : "添加词条 ▼", GUILayout.Width(120)))
-                _typePickerOpen = !_typePickerOpen;
-            if (GUILayout.Button("清空方案", GUILayout.Width(90))) { picks.Clear(); _sel = -1; SavePreset(); }
-            GUILayout.Label($"已选 {picks.Count} 条", GUILayout.Width(90));
+            if (GUILayout.Button("添加词条 ▼", GUILayout.Width(110))) AddPickDialog(picks);
+            if (GUILayout.Button("清空方案", GUILayout.Width(90))) { picks.Clear(); _pickerRow = -1; _typePickerOpen = false; SavePreset(); }
+            GUILayout.Label($"已选 {picks.Count} 条  总点数 {TotalPoints(picks)}", GUILayout.Width(170));
+            GUILayout.Label("步进", GUILayout.Width(32));
+            if (GUILayout.Button("-", GUILayout.Width(22))) _step = Mathf.Max(1, _step - 1);
+            GUILayout.Label(_step.ToString(), GUILayout.Width(24));
+            if (GUILayout.Button("+", GUILayout.Width(22))) _step = Mathf.Min(20, _step + 1);
             GUILayout.EndHorizontal();
 
             GUILayout.Label("条数上限（按品质）：" + RarityAffixSummary());
+            bool strict = CfgStrictPoints.Value;
+            if (GUILayout.Toggle(strict, " 严格点数（单条 |点数|≤5、净额 |Σ点数| ≤ 品质预算、条数 ≤ maxSpeNum）", GUILayout.Width(490)) != strict)
+                CfgStrictPoints.Value = !strict;
+            GUILayout.Label(CfgStrictPoints.Value
+                ? "校验的是「代数和」：可以用负词条去换预算，例如 +5+5+5+5−5−5 = 净额 10，仍是完美品质的上限，但拿到了 4 条正属性。"
+                : "已关闭：点数不限（含负数），会造出原版不可能存在的装备。");
+            GUILayout.Label("点数可为负（在 1 点按 − 会直接跳到 −1，跳过 0）；负数就是减益词条。");
 
-            if (_typePickerOpen)
+            // ---- 类型选择器 ----
+            if (_typePickerOpen && _pickerRow >= 0 && _pickerRow < picks.Count)
             {
+                GUILayout.Label($"为第 {_pickerRow + 1} 条选择类型：");
                 int tc = TypeCount();
                 _typeScroll = GUILayout.BeginScrollView(_typeScroll, GUILayout.Height(110));
                 for (int i = 0; i < tc; i++)
                 {
-                    if (GUILayout.Button($"{i}. {TypeName(i)}{(IsPercent(i) ? "（百分比）" : "")}", "Button"))
+                    if (GUILayout.Button($"{i}. {TypeName(i)}{(IsPercent(i) ? "（百分比）" : "")}  每点 {SpeValue(i):0.####}", "Button"))
                     {
-                        picks.Add(new AffixPick { type = i, display = 0f });
-                        _sel = picks.Count - 1;
+                        picks[_pickerRow].type = i;
                         _typePickerOpen = false;
+                        _pickerRow = -1;
                         SavePreset();
                     }
                 }
                 GUILayout.EndScrollView();
             }
 
-            _pickScroll = GUILayout.BeginScrollView(_pickScroll, GUILayout.Height(130));
+            // ---- 词条行 ----
+            _pickScroll = GUILayout.BeginScrollView(_pickScroll, GUILayout.Height(150));
             for (int i = 0; i < picks.Count; i++)
             {
                 var p = picks[i];
                 GUILayout.BeginHorizontal();
-                GUILayout.Label($"{i + 1}. {TypeName(p.type)}", GUILayout.Width(170));
-                GUILayout.Label(DisplayText(p.type, p.display), GUILayout.Width(90));
-                bool isSel = _sel == i;
-                if (GUILayout.Toggle(isSel, isSel ? "● 选中" : "选中", "Button", GUILayout.Width(64)) && !isSel)
+                if (GUILayout.Button($"{i + 1}. {TypeName(p.type)} ▼", GUILayout.Width(150)))
                 {
-                    _sel = i;
-                    _input = "";
+                    _pickerRow = i;
+                    _typePickerOpen = true;
                 }
-                if (GUILayout.Button("删除", GUILayout.Width(56)))
+                if (GUILayout.Button("−", GUILayout.Width(26)))
+                {
+                    int np = p.points - _step;
+                    if (np == 0) np = -_step;                       // 跳过 0：1 → −1
+                    p.points = Mathf.Max(CfgStrictPoints.Value ? -5 : -99, np);
+                    SavePreset();
+                }
+                GUILayout.Label($"点数 {p.points}", GUILayout.Width(64));
+                if (GUILayout.Button("+", GUILayout.Width(26)))
+                {
+                    int np = p.points + _step;
+                    if (np == 0) np = _step;                        // 跳过 0：−1 → 1
+                    p.points = Mathf.Min(CfgStrictPoints.Value ? 5 : 99, np);
+                    SavePreset();
+                }
+                GUILayout.Label("= " + RawToDisplayText(p.type, PointsToRaw(p.type, p.points)), GUILayout.Width(110));
+                if (GUILayout.Button("×", GUILayout.Width(26)))
                 {
                     picks.RemoveAt(i);
-                    if (_sel >= picks.Count) _sel = picks.Count - 1;
+                    if (_pickerRow == i) { _pickerRow = -1; _typePickerOpen = false; }
                     SavePreset();
                     break;
                 }
                 GUILayout.EndHorizontal();
             }
+            if (picks.Count == 0) GUILayout.Label("（空方案 —— 制作时保持游戏随机词条）");
             GUILayout.EndScrollView();
 
-            GUILayout.Space(4);
-            if (_sel < 0 || _sel >= picks.Count)
-            {
-                GUILayout.Label("点某一行右侧「选中」后，用下面的键盘输入数值。");
-                return;
-            }
+            GUILayout.Label("点数 × 每点数值 = 实际加成；正数增益、负数减益。原版每条恰好 5 点，");
+            GUILayout.Label("严格模式下用负词条腾预算，可以让想要的属性条数变多而净额不变。");
+        }
 
-            var cur = picks[_sel];
-            bool pct = IsPercent(cur.type);
-            GUILayout.Label($"目标：{TypeName(cur.type)}   当前 {DisplayText(cur.type, cur.display)}   "
-                          + (pct ? "（输入 6 = +6%）" : "（输入 5 = +5）"));
-
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("输入", GUILayout.Width(36));
-            GUILayout.Label(string.IsNullOrEmpty(_input) ? "—" : _input, GUILayout.Width(120));
-            if (GUILayout.Button("应用", GUILayout.Width(66))) ApplyInput(picks, pct);
-            if (GUILayout.Button("清空输入", GUILayout.Width(80))) _input = "";
-            GUILayout.EndHorizontal();
-
-            GUILayout.BeginHorizontal();
-            for (int d = 1; d <= 7; d++) { int dd = d; if (GUILayout.Button(dd.ToString(), GUILayout.Width(36))) Append(dd.ToString()); }
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("8", GUILayout.Width(36))) Append("8");
-            if (GUILayout.Button("9", GUILayout.Width(36))) Append("9");
-            if (GUILayout.Button("0", GUILayout.Width(36))) Append("0");
-            if (GUILayout.Button(".", GUILayout.Width(36))) Append(".");
-            if (GUILayout.Button("±", GUILayout.Width(36))) { if (_input.StartsWith("-")) _input = _input.Substring(1); else _input = "-" + _input; }
-            if (GUILayout.Button("←", GUILayout.Width(36))) { if (_input.Length > 0) _input = _input.Substring(0, _input.Length - 1); }
-            GUILayout.Label("支持小数与负数", GUILayout.Width(140));
-            GUILayout.EndHorizontal();
+        private void AddPickDialog(List<AffixPick> picks)
+        {
+            picks.Add(new AffixPick { type = 0, points = 5 });
+            _pickerRow = picks.Count - 1;
+            _typePickerOpen = true;
+            SavePreset();
         }
 
         private void DrawRarityTable()
@@ -610,28 +787,6 @@ namespace HB2CraftEditor
             return "类型" + type;
         }
 
-        private void Append(string s)
-        {
-            if (s == "." && _input.Contains(".")) return;
-            if (s == "." && (_input.Length == 0 || _input == "-")) _input += "0";
-            if (_input.Replace("-", "").Replace(".", "").Length >= 7) return;
-            _input += s;
-        }
-
-        private void ApplyInput(List<AffixPick> picks, bool pct)
-        {
-            float v;
-            if (!float.TryParse(_input, System.Globalization.NumberStyles.Float,
-                                System.Globalization.CultureInfo.InvariantCulture, out v))
-            {
-                Log.LogWarning($"[Affix] 输入无效：\"{_input}\"");
-                return;
-            }
-            if (_sel < 0 || _sel >= picks.Count) return;
-            picks[_sel].display = v;
-            SavePreset();
-            _input = "";
-        }
     }
 
     // ================================================================= 补丁
