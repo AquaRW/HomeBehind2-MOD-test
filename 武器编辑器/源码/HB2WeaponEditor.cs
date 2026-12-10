@@ -3,7 +3,7 @@
 //
 // ============================ 两个功能 ============================
 //
-// ① 掉落品质锁定
+// ① 掉落品质下限（低于下限的提升上来，本来更高的不动）
 //    所有武器来源都经过同一个生成器 ReGameController.WeaponGenerator：
 //      敌人掉落 FightController.WinTrophies
 //      搜索/事件 LocalEventController.SearchForWeapon / GetRandomItem / SearchAmbushCar / BuyWeapon
@@ -58,7 +58,7 @@ namespace HB2WeaponEditor
     {
         public const string GUID = "com.aquaregia.hb2.weaponeditor";
         public const string NAME = "HB2 Weapon Editor";
-        public const string VERSION = "1.1.0";
+        public const string VERSION = "1.2.0";
 
         internal static ManualLogSource Log;
 
@@ -96,13 +96,13 @@ namespace HB2WeaponEditor
             Log = Logger;
 
             CfgHotkey = Config.Bind("UI", "Hotkey", KeyCode.F10, "打开/关闭武器编辑器");
-            CfgDropRareLv = Config.Bind("Drop", "ForceRareLv", -1,
-                "掉落武器品质锁定：-1 = 不修改（原生）；0~6 = 锁定为该品质");
+            CfgDropRareLv = Config.Bind("Drop", "MinRareLv", -1,
+                "掉落武器品质下限：-1 = 不修改（原生）；0~6 = 低于该品级的武器提升到该品级（本来更高的不动）");
             CfgAffectEnemies = Config.Bind("Drop", "AffectEnemies", false,
-                "是否也影响敌人自己装备的武器（开启后敌人也会拿到锁定品质的武器）");
+                "是否也影响敌人自己装备的武器（开启后敌人也会拿到高于下限的武器）");
             CfgStrictPoints = Config.Bind("Affix", "StrictPoints", true,
                 "严格点数：单条 |点数|≤5、净额 |Σ点数| ≤ 该武器品质的预算、条数 ≤ maxSpeNum（可按字面造出游戏原版范围内的武器）");
-            CfgVerbose = Config.Bind("Debug", "Verbose", false, "打印每次品质锁定的细节");
+            CfgVerbose = Config.Bind("Debug", "Verbose", false, "打印每次品质提升的细节");
 
             LogRareTable();
 
@@ -118,7 +118,7 @@ namespace HB2WeaponEditor
                         if (m.Name == "WeaponGenerator" && m.GetParameters().Length == 4) { tWeaponGen = m; break; }
                 }
                 _harmony.Patch(tWeaponGen, postfix: new HarmonyMethod(typeof(Patches), nameof(Patches.WeaponGenPostfix)));
-                Log.LogInfo("[Hook] WeaponGenerator -> 品质锁定");
+                Log.LogInfo("[Hook] WeaponGenerator -> 品质下限提升");
 
                 var tNpc = typeof(NpcArmy).GetMethod("GenerateNpcData", Type.EmptyTypes);
                 _harmony.Patch(tNpc,
@@ -306,19 +306,21 @@ namespace HB2WeaponEditor
         internal static string PickText(AffixPick p)
             => $"{TypeName(p.type)} {RawToDisplayText(p.type, PointsToRaw(p.type, p.points))}";
 
-        // ============================================================ 功能一：品质锁定
-        internal static void ForceQuality(ReWeaponData w)
+        // ============================================================ 功能一：掉落品质下限
+        /// 低于所选品级的武器，提升到该品级；已经是更高品质的不动。
+        internal static void RaiseQuality(ReWeaponData w)
         {
             if (w == null) return;
-            int want = CfgDropRareLv.Value;
-            if (want < 0) return;
+            int floor = CfgDropRareLv.Value;
+            if (floor < 0) return;
             if (InSpeWeapon) return;                                  // 剧情/任务特殊武器有手写词条，不动
             if (InNpcGenerate && !CfgAffectEnemies.Value) return;      // 敌人自己装备的武器
 
             int old = w.rareLv;
-            if (want < 0 || want > 6) want = Mathf.Clamp(want, 0, 6);
-            if (old == want) return;
+            floor = Mathf.Clamp(floor, 0, 6);
+            if (old >= floor) return;                                  // 已满足下限，原样保留
 
+            int want = floor;
             try
             {
                 // 1) 基础数值按品质期望系数补偿
@@ -326,11 +328,16 @@ namespace HB2WeaponEditor
                 float kOld = 0.04f * (old - 1.5f);
                 float kNew = 0.04f * (want - 1.5f);
                 float f = (1f + kNew) / (1f + kOld);
-                w.baseMinDam *= f;
-                w.baseMaxDam *= f;
-                w.acc *= f;
-                w.speed *= f;
-                w.antiDef *= f;
+
+                // ★ 补偿之后必须按原版 WeaponGenerator 的取整规则收口，
+                //    否则会留下 1.204082 这种小数（原版穿甲是整数、命中/速度是两位小数）
+                float minDam = (float)Math.Round(w.baseMinDam * f, 1);
+                float maxDam = (float)Math.Round(w.baseMaxDam * f, 2);
+                w.baseMinDam = minDam;
+                w.baseMaxDam = Mathf.Max(minDam + 1f, maxDam);
+                w.acc = (float)Math.Round(w.acc * f, 2);
+                w.speed = (float)Math.Round(w.speed * f, 2);
+                w.antiDef = (float)Math.Round(w.antiDef * f, 0);        // 原版是整数
 
                 // 2) 品质
                 w.rareLv = want;
@@ -359,7 +366,7 @@ namespace HB2WeaponEditor
 
                 ForceCount++;
                 if (CfgVerbose.Value)
-                    Log?.LogInfo($"[Drop] {w.name}  {old} -> {want}({RareNameOf(want)})  数值×{f:0.###}  词条上限{cap}");
+                    Log?.LogInfo($"[Drop] {w.name}  {old}->{want}({RareNameOf(want)})  数值×{f:0.###}  词条上限{cap}");
             }
             catch (Exception e) { Log?.LogError("[Drop] " + e.Message); }
         }
@@ -586,9 +593,9 @@ namespace HB2WeaponEditor
         // ---------------------------------------------------------- 第 1 页
         private void DrawDropPage()
         {
-            GUILayout.Label("—— 掉落武器品质锁定 ——");
+            GUILayout.Label("—— 掉落武器品质下限 ——");
             GUILayout.BeginHorizontal();
-            GUILayout.Label("品质", GUILayout.Width(40));
+            GUILayout.Label("下限", GUILayout.Width(40));
             bool rnd = CfgDropRareLv.Value < 0;
             if (GUILayout.Toggle(rnd, "不修改", "Button", GUILayout.Width(64)) && !rnd) CfgDropRareLv.Value = -1;
             for (int v = 0; v <= 6; v++)
@@ -598,14 +605,17 @@ namespace HB2WeaponEditor
                     CfgDropRareLv.Value = v;
             }
             GUILayout.EndHorizontal();
+            GUILayout.Label(CfgDropRareLv.Value < 0
+                ? "不修改：完全按游戏原生随机。"
+                : $"低于「{RareNameOf(CfgDropRareLv.Value)}」的武器会被提升到该品级；本来就更高的保持原样（不会下降）。");
 
             GUILayout.Space(4);
             bool ae = CfgAffectEnemies.Value;
             if (GUILayout.Toggle(ae, " 同时影响敌人自己装备的武器", "Button", GUILayout.Width(240)) != ae)
                 CfgAffectEnemies.Value = !ae;
             GUILayout.Label(CfgAffectEnemies.Value
-                ? "敌人也会拿到锁定品质的武器 → 敌人会变强。"
-                : "敌人装备的武器保持原生随机（推荐）。玩家获得的所有武器都被锁定。");
+                ? "敌人也会拿到高于下限的武器 → 敌人会变强。"
+                : "敌人装备的武器保持原生随机（推荐）。玩家获得的所有武器都受下限影响。");
 
             GUILayout.Space(6);
             GUILayout.Label("覆盖范围（都走同一个 WeaponGenerator）：");
@@ -619,8 +629,8 @@ namespace HB2WeaponEditor
             GUILayout.Label(RareTableText());
 
             GUILayout.Space(6);
-            GUILayout.Label($"本次会话已锁定 {ForceCount} 把武器");
-            GUILayout.Label("提示：商店库存是提前生成好的，锁定后要等下次刷新才看得到效果；");
+            GUILayout.Label($"本次会话已提升 {ForceCount} 把武器");
+            GUILayout.Label("提示：商店库存是提前生成好的，改了要等下次刷新才看得到效果；");
             GUILayout.Label("      已经在你背包里的武器不会被追溯修改（要改请用第 2 页）。");
         }
 
@@ -764,10 +774,10 @@ namespace HB2WeaponEditor
         // ============================================================ 补丁
         internal static class Patches
         {
-            // 掉落品质锁定（WeaponGenerator 的 4 参重载是最终实现，其余重载都转发到它）
+            // 掉落品质下限（WeaponGenerator 的 4 参重载是最终实现，其余重载都转发到它）
             public static void WeaponGenPostfix(ReWeaponData __result)
             {
-                try { ForceQuality(__result); }
+                try { RaiseQuality(__result); }
                 catch (Exception e) { Log?.LogError("[Drop] postfix " + e.Message); }
             }
 

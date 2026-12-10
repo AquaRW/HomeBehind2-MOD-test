@@ -69,7 +69,7 @@ namespace HB2CraftEditor
     {
         public const string GUID = "com.aquaregia.hb2.crafteditor";
         public const string NAME = "HB2 Craft Editor";
-        public const string VERSION = "1.2.0";
+        public const string VERSION = "1.3.1";
 
         internal static ManualLogSource Log;
 
@@ -84,6 +84,9 @@ namespace HB2CraftEditor
         internal static ConfigEntry<int> CfgDecoRareLv;
         // 饰品产出类型（-1 = 随机）
         internal static ConfigEntry<int> CfgDecoType;
+        // 掉落品质下限（只影响掉落/商店/敌人，不影响制作；-1 = 不改）
+        internal static ConfigEntry<int> CfgArmorDropMin;
+        internal static ConfigEntry<int> CfgDecoDropMin;
         // 严格点数（总点数不得超过品质的原版上限）
         internal static ConfigEntry<bool> CfgStrictPoints;
 
@@ -105,7 +108,7 @@ namespace HB2CraftEditor
 
         // ---------------- UI ----------------
         bool _show;
-        Rect _win = new Rect(150, 60, 660, 640);
+        Rect _win = new Rect(150, 60, 660, 520);
         int _page;                       // 0 = 装备制作, 1 = 饰品制作
         int _pickerRow = -1;             // 正在选类型的那一行
         bool _typePickerOpen;
@@ -137,6 +140,10 @@ namespace HB2CraftEditor
                 "饰品产出类型：-1 = 随机（原生，只会出前 4 种）；0=挂坠 1=手表 2=水壶 3=书籍");
             CfgStrictPoints = Config.Bind("Craft", "StrictPoints", true,
                 "严格点数：每条词条 ≤5 点、总点数 ≤ 该品质的 pointMax、条数 ≤ maxSpeNum —— 保证造出来的数值在游戏原版可滚动范围内；关掉可自由设置（会造出原版不存在的装备）");
+            CfgArmorDropMin = Config.Bind("Drop", "ArmorMinRareLv", -1,
+                "掉落护甲品质下限：【会影响掉落/商店/敌人掉落】-1 = 不改；0~6 = 低于该品级的提升上来，本来更高的不动。不影响制作");
+            CfgDecoDropMin = Config.Bind("Drop", "DecoMinRareLv", -1,
+                "掉落饰品品质下限：【会影响掉落/商店/敌人掉落】-1 = 不改；2~6 = 低于该品级的提升上来（原版钳 2~6）。不影响制作");
 
             string root = Path.Combine(Paths.PluginPath, "HB2CraftEditor");
             Directory.CreateDirectory(root);
@@ -373,7 +380,7 @@ namespace HB2CraftEditor
             return cap;
         }
 
-        /// "白色 1 条 ｜ 绿色 2 条 ｜ 蓝色 3 条 …"（直接取自游戏 RareData 表）
+        /// "损坏 3 条 ｜ 粗劣 2 条 ｜ …"（直接取自游戏 RareData 表）
         internal static string RarityAffixSummary()
         {
             try
@@ -388,6 +395,27 @@ namespace HB2CraftEditor
                     if (r == null) continue;
                     string nm = string.IsNullOrEmpty(r.rareName) ? ("品质" + i) : r.rareName;
                     parts.Add($"{nm} {Mathf.Max(1, r.maxSpeNum)} 条");
+                }
+                return parts.Count == 0 ? "（表为空）" : string.Join(" ｜ ", parts.ToArray());
+            }
+            catch { return "（读取失败）"; }
+        }
+
+        /// "损坏 -8~-6 ｜ 粗劣 -5~-3 ｜ …"（词条总点数范围，同样来自 RareData）
+        internal static string RarityPointSummary()
+        {
+            try
+            {
+                var gd = ReGameController.Instance;
+                var list = gd?.rareData;
+                if (list == null || list.Count == 0) return "（进游戏读档后显示）";
+                var parts = new List<string>();
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var r = list[i];
+                    if (r == null) continue;
+                    string nm = string.IsNullOrEmpty(r.rareName) ? ("品质" + i) : r.rareName;
+                    parts.Add(r.pointMin == r.pointMax ? $"{nm} {r.pointMin}" : $"{nm} {r.pointMin}~{r.pointMax}");
                 }
                 return parts.Count == 0 ? "（表为空）" : string.Join(" ｜ ", parts.ToArray());
             }
@@ -601,22 +629,37 @@ namespace HB2CraftEditor
         // ---------------------------------------------------------- 第 1 页：装备（护甲）
         private void DrawEquipPage()
         {
-            GUILayout.Label("—— 护甲品质强制（原生：0~6 由时机条决定）——");
+            GUILayout.Label("—— 护甲品质（制作时强制；原生由时机条决定 0~6）——");
             DrawRareLvRow(CfgArmorRareLv, 0, 6);
 
+            GUILayout.Space(2);
+            GUILayout.Label("—— 护甲掉落品质下限（只影响掉落/商店/敌人，不影响制作）——");
+            DrawFloorRow(CfgArmorDropMin, 0, 6);
+            GUILayout.Label(CfgArmorDropMin.Value < 0
+                ? "不修改：掉落的护甲品质完全按游戏原生随机。"
+                : "[注意] 开启后所有来源（战利品 / 商店 / 事件 / 敌人装备）掉落的护甲都会至少是「"
+                  + RareNameOf(CfgArmorDropMin.Value) + "」。");
+
             GUILayout.Space(4);
-            DrawAffixEditor(Picks, "装备词条方案（按游戏内显示值填，百分比类 6 = +6%）");
-            DrawRarityTable();
+            DrawAffixEditor(Picks, "装备词条方案（点数 × 每点数值 = 实际加成）");
         }
 
         // ---------------------------------------------------------- 第 2 页：饰品
         private void DrawDecoPage()
         {
-            GUILayout.Label("—— 饰品品质强制（原生：钳在 2~6，且受据点加成影响）——");
+            GUILayout.Label("—— 饰品品质（制作时强制；原生钳在 2~6）——");
             DrawRareLvRow(CfgDecoRareLv, 2, 6);
 
+            GUILayout.Space(2);
+            GUILayout.Label("—— 饰品掉落品质下限（只影响掉落/商店/敌人，不影响制作）——");
+            DrawFloorRow(CfgDecoDropMin, 2, 6);
+            GUILayout.Label(CfgDecoDropMin.Value < 0
+                ? "不修改：掉落的饰品品质完全按游戏原生随机（原版钳 2~6）。"
+                : "[注意] 开启后所有来源（战利品 / 商店 / 事件 / 敌人装备）掉落的饰品都会至少是「"
+                  + RareNameOf(CfgDecoDropMin.Value) + "」。");
+
             GUILayout.Space(4);
-            GUILayout.Label("—— 饰品产出类型（原生只会随机出前 4 种）——");
+            GUILayout.Label("—— 饰品产出类型（只影响制作，原生只会随机出前 4 种）——");
             GUILayout.BeginHorizontal();
             GUILayout.Label("类型", GUILayout.Width(40));
             bool rnd = CfgDecoType.Value < 0;
@@ -631,9 +674,7 @@ namespace HB2CraftEditor
             GUILayout.Label("注：4 种饰品只在名字/图标上不同，词条池与数值完全一致（游戏本身没有按类型区分的词条表）。");
 
             GUILayout.Space(4);
-            DrawAffixEditor(DecoPicks, "饰品专属词条方案（按游戏内显示值填，独立于装备）");
-
-            DrawRarityTable();
+            DrawAffixEditor(DecoPicks, "饰品专属词条方案（点数模式，独立于装备）");
         }
 
         // ---------------------------------------------------------- 公共部件
@@ -643,6 +684,22 @@ namespace HB2CraftEditor
             GUILayout.Label("品质", GUILayout.Width(40));
             bool rnd = cfg.Value < 0;
             if (GUILayout.Toggle(rnd, "随机", "Button", GUILayout.Width(60)) && !rnd) cfg.Value = -1;
+            for (int v = min; v <= max; v++)
+            {
+                bool sel = cfg.Value == v;
+                string nm = RareNameOf(v);
+                if (GUILayout.Toggle(sel, $"{v}·{nm}", "Button", GUILayout.Width(76)) && !sel) cfg.Value = v;
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        /// 掉落下限：-1 = 不改，其余 = 至少该品级
+        private void DrawFloorRow(ConfigEntry<int> cfg, int min, int max)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("下限", GUILayout.Width(40));
+            bool off = cfg.Value < 0;
+            if (GUILayout.Toggle(off, "不修改", "Button", GUILayout.Width(60)) && !off) cfg.Value = -1;
             for (int v = min; v <= max; v++)
             {
                 bool sel = cfg.Value == v;
@@ -667,20 +724,20 @@ namespace HB2CraftEditor
             GUILayout.EndHorizontal();
 
             GUILayout.Label("条数上限（按品质）：" + RarityAffixSummary());
+            GUILayout.Label("点数范围（按品质）：" + RarityPointSummary());
             bool strict = CfgStrictPoints.Value;
             if (GUILayout.Toggle(strict, " 严格点数（单条 |点数|≤5、净额 |Σ点数| ≤ 品质预算、条数 ≤ maxSpeNum）", GUILayout.Width(490)) != strict)
                 CfgStrictPoints.Value = !strict;
             GUILayout.Label(CfgStrictPoints.Value
-                ? "校验的是「代数和」：可以用负词条去换预算，例如 +5+5+5+5−5−5 = 净额 10，仍是完美品质的上限，但拿到了 4 条正属性。"
-                : "已关闭：点数不限（含负数），会造出原版不可能存在的装备。");
-            GUILayout.Label("点数可为负（在 1 点按 − 会直接跳到 −1，跳过 0）；负数就是减益词条。");
+                ? "校验「代数和」：可用负词条换预算，如 +5+5+5+5−5−5 = 净额 10（完美上限），却拿到 4 条正属性。负词条 = 减益，1 点按 − 直接跳 −1。"
+                : "严格点数已关闭：点数不限（含负数），会造出原版不可能存在的装备。");
 
             // ---- 类型选择器 ----
             if (_typePickerOpen && _pickerRow >= 0 && _pickerRow < picks.Count)
             {
                 GUILayout.Label($"为第 {_pickerRow + 1} 条选择类型：");
                 int tc = TypeCount();
-                _typeScroll = GUILayout.BeginScrollView(_typeScroll, GUILayout.Height(110));
+                _typeScroll = GUILayout.BeginScrollView(_typeScroll, GUILayout.Height(96));
                 for (int i = 0; i < tc; i++)
                 {
                     if (GUILayout.Button($"{i}. {TypeName(i)}{(IsPercent(i) ? "（百分比）" : "")}  每点 {SpeValue(i):0.####}", "Button"))
@@ -695,7 +752,7 @@ namespace HB2CraftEditor
             }
 
             // ---- 词条行 ----
-            _pickScroll = GUILayout.BeginScrollView(_pickScroll, GUILayout.Height(150));
+            _pickScroll = GUILayout.BeginScrollView(_pickScroll, GUILayout.Height(120));
             for (int i = 0; i < picks.Count; i++)
             {
                 var p = picks[i];
@@ -745,24 +802,6 @@ namespace HB2CraftEditor
             SavePreset();
         }
 
-        private void DrawRarityTable()
-        {
-            GUILayout.Space(4);
-            GUILayout.Label("—— 品质 → 词条（只读，来自游戏 RareData 表）——");
-            try
-            {
-                var list = ReGameController.Instance != null ? ReGameController.Instance.rareData : null;
-                if (list == null) { GUILayout.Label("（未读到 RareData，进一次游戏后就会显示）"); return; }
-                for (int i = 0; i < list.Count; i++)
-                {
-                    var r = list[i];
-                    if (r == null) continue;
-                    GUILayout.Label($"rareLv {i}  {r.rareName}    词条总点数 {r.pointMin}~{r.pointMax}    条数上限 {r.maxSpeNum}");
-                }
-            }
-            catch (Exception e) { GUILayout.Label("读取品质表失败: " + e.Message); }
-        }
-
         internal static string RareNameOf(int rareLv)
         {
             try
@@ -799,16 +838,26 @@ namespace HB2CraftEditor
     }
 
     /// 护甲词条生成 → 品质强制（改参数）+ 词条方案覆盖（改结果）
+    /// 注意：ArmorSpeGenerator 是「制作」和「掉落/商店/敌人」共用的，
+    ///      用 InCraft 分流：制作时按锁定值，掉落时按下限值（默认不改）
     [HarmonyPatch(typeof(ReGameController), "ArmorSpeGenerator")]
     internal static class Patch_ArmorSpe
     {
-        /// 品质强制：改参数而不是改结果，这样点数/条数/价值都按新品质重算
+        /// 品质：改参数而不是改结果，这样点数/条数/价值都按新品质重算
         static void Prefix(ref int rareLv)
         {
             try
             {
-                int force = CraftEditorPlugin.CfgArmorRareLv.Value;
-                if (force >= 0) rareLv = Mathf.Clamp(force, 0, 6);
+                if (CraftEditorPlugin.InCraft)
+                {
+                    int force = CraftEditorPlugin.CfgArmorRareLv.Value;
+                    if (force >= 0) rareLv = Mathf.Clamp(force, 0, 6);
+                }
+                else
+                {
+                    int floor = CraftEditorPlugin.CfgArmorDropMin.Value;
+                    if (floor >= 0 && rareLv < floor) rareLv = Mathf.Clamp(floor, 0, 6);
+                }
             }
             catch { }
         }
@@ -821,17 +870,26 @@ namespace HB2CraftEditor
     }
 
     /// 饰品生成 → 品质强制 + 类型强制 + 词条覆盖（1 参重载会调用 2 参，所以只补 2 参）
+    /// 同样被制作和掉落共用，用 InCraft 分流
     [HarmonyPatch(typeof(ReGameController), "DecorationGenerator",
         new[] { typeof(int), typeof(bool) })]
     internal static class Patch_DecoGen
     {
-        /// 品质强制（原版内部还会 Clamp 到 2~6）
+        /// 品质（原版内部还会 Clamp 到 2~6）
         static void Prefix(ref int rareLv)
         {
             try
             {
-                int force = CraftEditorPlugin.CfgDecoRareLv.Value;
-                if (force >= 0) rareLv = Mathf.Clamp(force, 2, 6);
+                if (CraftEditorPlugin.InCraft)
+                {
+                    int force = CraftEditorPlugin.CfgDecoRareLv.Value;
+                    if (force >= 0) rareLv = Mathf.Clamp(force, 2, 6);
+                }
+                else
+                {
+                    int floor = CraftEditorPlugin.CfgDecoDropMin.Value;
+                    if (floor >= 0 && rareLv < floor) rareLv = Mathf.Clamp(floor, 2, 6);
+                }
             }
             catch { }
         }
@@ -840,9 +898,9 @@ namespace HB2CraftEditor
         {
             try
             {
-                // 产出类型强制（原版 Random.Range(0,4) 只会出前 4 种）
+                // 产出类型强制：原版 Random.Range(0,4) 只会出前 4 种 —— 只影响制作
                 int type = CraftEditorPlugin.CfgDecoType.Value;
-                if (__result != null && type >= 0)
+                if (__result != null && type >= 0 && CraftEditorPlugin.InCraft)
                 {
                     __result.decorationType = type;
                     __result.name = CraftEditorPlugin.DecoTypeName(type);
