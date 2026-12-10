@@ -102,6 +102,20 @@ BepInEx\
 
 ---
 
+## 卸载
+
+本 MOD **不修改任何游戏原版文件**（全部是运行时补丁），卸载很干净：
+
+1. 删掉 `BepInEx\plugins\HB2CharEditor.dll`
+2. 删掉 `BepInEx\plugins\HB2CharEditor\` 文件夹（服装记录与外貌预设，想保留就留着）
+3. （可选）删掉 `BepInEx\config\com.aquaregia.hb2.chareditor.cfg`
+
+如果没装其它 BepInEx MOD，可以连 `winhttp.dll`、`doorstop_config.ini`、`BepInEx\core` 一起删掉，
+游戏就完全回到未安装状态。
+
+> 注意：已经改过的长相 / 属性 / 等级 / 天赋 / 职业 / 服装都写在**游戏存档**里，卸载后不会自动还原。
+> 本 MOD 不修改原版文件，因此不需要备份，也不产生备份文件。
+
 ## 已知限制
 
 - 换职业会清空已选天赋并洗点（与游戏剧情转职保持一致）
