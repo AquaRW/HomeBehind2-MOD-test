@@ -520,7 +520,7 @@ namespace HB2CharEditor
     {
         public const string GUID = "com.aquaregia.hb2.chareditor";
         public const string NAME = "HB2 Character Editor";
-        public const string VERSION = "0.6.1";
+        public const string VERSION = "0.8.0";
 
         internal static ManualLogSource Log;
         static ConfigEntry<bool> CfgVerbose;
@@ -540,6 +540,7 @@ namespace HB2CharEditor
         float _rosterTimer;
         bool _skinPickerOpen, _jobPickerOpen;
         Vector2 _skinScroll, _jobScroll;
+        int _pendingSex = -1;      // 待二次确认的性别（-1 = 无）
 
         // 持久化
         static readonly Dictionary<string, int> Wardrobe = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -709,6 +710,25 @@ namespace HB2CharEditor
             }
         }
 
+        /// 最后一道兜底：扫描全表找一个「确实存在」的 skin。
+        /// 典型触发场景：把角色性别改成女，但该职业没有对应性别的素材
+        /// → 职业装和衣柜服装都 FindSkin 不到 → 不设 skin → 整个模型隐形。
+        private static string FallbackSkin(Spine.SkeletonData data, int sex)
+        {
+            if (data == null) return null;
+            for (int id = 0; id <= 50; id++)
+            {
+                string s = SkinName(id, sex);
+                if (data.FindSkin(s) != null) return s;
+            }
+            for (int id = 0; id <= 50; id++)          // 同性别一套都没有 → 退到男性素材
+            {
+                string s = SkinName(id, 0);
+                if (data.FindSkin(s) != null) return s;
+            }
+            return null;
+        }
+
         private static void ApplyOutfitStatic(Hero hero, HeroData hd)
         {
             try
@@ -724,7 +744,15 @@ namespace HB2CharEditor
                     if (id >= 0) Log?.LogWarning($"[Skin] {want} 不存在，回退职业装");
                     want = JobSkinName(hd);
                 }
-                if (sk.Data.FindSkin(want) == null) return;
+                if (sk.Data.FindSkin(want) == null)
+                {
+                    // ★ 职业装也不存在：以前这里直接 return，结果是角色完全隐形。
+                    //   现在强制挑一个确实存在的 skin，保证人至少是可见的。
+                    string fb = FallbackSkin(sk.Data, hd.sex);
+                    if (fb == null) { Log?.LogError($"[Skin] {hd.name} 找不到任何可用 skin"); return; }
+                    Log?.LogWarning($"[Skin] {hd.name} 职业装 {JobSkinName(hd)} 不存在（性别={hd.sex}），强制回退到 {fb}");
+                    want = fb;
+                }
                 sk.SetSkin(want);
                 sk.SetSlotsToSetupPose();
                 AppliedSkin[hero] = id;
@@ -738,7 +766,276 @@ namespace HB2CharEditor
             catch (Exception e) { Log?.LogError("[Skin] " + e.Message); }
         }
 
+        /// 任意 skin 名是否存在于当前 Spine 数据里
+        private static bool SkinExists(string skinName)
+        {
+            try
+            {
+                foreach (var hero in LiveHeroes())
+                {
+                    var sa = hero != null ? hero.heroSkeleton : null;
+                    if (sa == null || sa.skeleton == null || sa.skeleton.Data == null) continue;
+                    return sa.skeleton.Data.FindSkin(skinName) != null;
+                }
+            }
+            catch { }
+            return true;   // 读不到数据时不拦人
+        }
+
+        /// 某个职业在指定性别下有没有模型素材（职业装 skin 存不存在）
+        private static bool JobSupportsSex(JobData jd, int sex)
+        {
+            if (jd == null) return true;
+            string id = string.IsNullOrEmpty(jd.skinID) ? "0" : jd.skinID;
+            return SkinExists("skin" + id + (sex != 0 ? "f" : ""));
+        }
+
+        /// 该角色「当前性别 + 职业」的默认服装是否存在
+        private static bool JobSkinExists(HeroData hd)
+        {
+            try
+            {
+                var name = JobSkinName(hd);
+                foreach (var hero in LiveHeroes())
+                {
+                    var sa = hero != null ? hero.heroSkeleton : null;
+                    if (sa == null || sa.skeleton == null || sa.skeleton.Data == null) continue;
+                    return sa.skeleton.Data.FindSkin(name) != null;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        /// 当前性别下第一个可用的服装 id
+        private static int FirstValidSkin(int sex)
+        {
+            foreach (int id in ValidSkins(sex)) return id;
+            return -1;
+        }
+
         private void ApplyOutfit(Hero hero, HeroData hd) => ApplyOutfitStatic(hero, hd);
+
+        /// 请求切换性别：当前职业支持目标性别就直接切，不支持就先弹二次确认
+        private void RequestSex(HeroData hd, int sex)
+        {
+            if (hd == null || hd.sex == sex) return;
+            var jd = Scripts.Job(hd);
+            if (!JobSupportsSex(jd, sex)) { _pendingSex = sex; return; }
+            SwitchSex(hd, sex);
+        }
+
+        /// 切换性别 —— 带防护版。
+        /// 隐形 bug 的成因是：建角色时 SkeletonRenderer.initialSkinName 被写成
+        /// "skin{职业skinID}" + (sex!=0 ? "f" : "")，如果这个 skin 不存在，
+        /// Spine 初始化会失败（skeleton 不 valid、mesh 为空、enabled=false）→ 模型隐形。
+        /// 所以这里切完性别必须：①判断新性别有没有素材 ②重建 skeleton 并同步 initialSkinName。
+        private void SwitchSex(HeroData hd, int sex)
+        {
+            if (hd == null || hd.sex == sex) return;
+            int old = hd.sex;
+            string oldJobSkin = JobSkinName(hd);          // 改之前的名字，日志用
+
+            hd.sex = sex;
+
+            // ① 该性别下「职业装」是否存在？不存在就找一套可用的替代服装
+            bool jobOk = JobSkinExists(hd);
+            int wid = ClampSkin(WardrobeIdFor(hd), sex);
+            if (!jobOk)
+            {
+                int fb = FirstValidSkin(sex);
+                if (fb < 0)
+                {
+                    // 该性别一套服装都没有 → 拒绝切换，回滚
+                    hd.sex = old;
+                    Log?.LogWarning($"[Sex] {hd.name} 没有{(sex != 0 ? "女" : "男")}性素材，已取消切换");
+                    return;
+                }
+                wid = fb;
+                Log?.LogWarning($"[Sex] {hd.name} 职业装无{(sex != 0 ? "女" : "男")}性素材，改用服装 [{fb}] 代替");
+            }
+            SetWardrobe(hd, wid);
+
+            // ② 脸部件压回该性别的合法范围（女性没有胡子）
+            try
+            {
+                var face = Scripts.FaceList(hd);
+                for (int i = 0; i < 8 && i < face.Count; i++)
+                {
+                    int max = MaxIndex(sex, i);
+                    if (face[i] > max) face[i] = max;
+                    if (i == 5 && sex != 0 && face[i] > 0) face[i] = -1;
+                }
+            }
+            catch { }
+            Scripts.Recalc(hd, true);
+
+            // ③ ★关键：重建 skeleton，否则还停在旧的 initialSkinName 上
+            RebuildSkeleton(hd);
+
+            Log?.LogInfo($"[Sex] {hd.name} 性别 {old}→{sex}（原职业装 {oldJobSkin}），服装={WardrobeIdFor(hd)}");
+        }
+
+        /// 重建某个角色的 Spine 渲染：同步 initialSkinName → enabled → Initialize(true) → 重新贴脸
+        private int RebuildSkeleton(HeroData hd)
+        {
+            int n = 0;
+            foreach (var hero in LiveHeroes())
+            {
+                if (hero == null || hero.heroData != hd) continue;
+                var sa = hero.heroSkeleton;
+                if (sa == null) continue;
+                n++;
+                try
+                {
+                    int wid = WardrobeIdFor(hd);
+                    sa.initialSkinName = wid < 0 ? JobSkinName(hd) : SkinName(wid, hd.sex);
+                    sa.enabled = true;
+                    sa.Initialize(true);
+                    ApplyOutfitStatic(hero, hd);
+                }
+                catch (Exception e)
+                {
+                    Log?.LogError($"[Sex] {hd.name} skeleton 重建失败: {e.Message}");
+                    try { hero.gameObject.SetActive(false); hero.gameObject.SetActive(true); } catch { }
+                }
+            }
+            return n;
+        }
+
+
+        /// 真正的成因（IL + 运行时诊断实证）：
+        ///   PlayerArmy.AddNewHeroSkeleton 建角色时，把
+        ///       SkeletonRenderer.initialSkinName = "skin" + 职业skinID + (sex!=0?"f":"")
+        ///   写进模板再实例化。如果这个 skin 不存在（典型：把性别改成女，而该职业没有女性素材），
+        ///   Spine 初始化时 SetSkin 失败 → skeleton 不 valid → MeshFilter/MeshRenderer 全是空
+        ///   → 组件停在 enabled=false，整个模型不可见。
+        ///   这种状态下光调 SetSkin 是救不回来的，必须 Initialize(true) 重建。
+        private void FixInvisible(HeroData hd)
+        {
+            // ① 先把「性别 + 职业」修到有素材的组合（这才是根因）
+            if (!JobSkinExists(hd))
+            {
+                int old = hd.sex;
+                int other = old != 0 ? 0 : 1;
+                hd.sex = other;
+                if (JobSkinExists(hd))
+                    Log?.LogWarning($"[Fix] {hd.name} 性别 {old}→{other}（原性别要求 skin{(hd.sex != 0 ? "" : "f")} 那套不存在，这才是隐形原因）");
+                else
+                {
+                    hd.sex = old;
+                    Log?.LogError($"[Fix] {hd.name} 两种性别的职业装都不存在，无法修复");
+                }
+            }
+
+            // ② 服装回到「跟随职业」
+            SetWardrobe(hd, -1);
+
+            // ③ 脸部件压回合法范围
+            try
+            {
+                var face = Scripts.FaceList(hd);
+                for (int i = 0; i < 8 && i < face.Count; i++)
+                {
+                    int max = MaxIndex(hd.sex, i);
+                    if (face[i] > max) face[i] = max;
+                }
+            }
+            catch { }
+            Scripts.Recalc(hd, true);
+
+            // ④ 重建渲染：改 initialSkinName + enabled + Initialize(true)，再重新贴脸
+            int rebuilt = RebuildSkeleton(hd);
+            if (rebuilt == 0)
+            {
+                Log?.LogWarning($"[Fix] 场景里没找到 {hd.name} 的 Hero 实例 —— 到营地/队伍界面再试一次");
+                return;
+            }
+            Log?.LogInfo($"[Fix] 完成（性别={hd.sex}，服装={WardrobeIdFor(hd)}，重建 {rebuilt} 个实例）");
+        }
+
+        /// 把某个角色所有和「可见性」有关的状态全部 dump 到日志，
+        /// 用来定位模型隐形的真实原因（skin / scale / renderer / material / 父子层级）。
+        private void DiagnoseHero(HeroData hd)
+        {
+            if (hd == null) return;
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("========== [Diag] 外观诊断 ==========");
+            sb.AppendLine($"[Diag] HeroData: name={hd.name} job={hd.jobName} sex={hd.sex} lv={hd.lv}");
+            try
+            {
+                var f = Scripts.FaceList(hd);
+                sb.Append("[Diag] faceID = ");
+                foreach (var v in f) sb.Append(v).Append(' ');
+                sb.AppendLine();
+            }
+            catch (Exception e) { sb.AppendLine("[Diag] faceID 读取失败: " + e.Message); }
+            sb.AppendLine($"[Diag] 职业装应为 = {JobSkinName(hd)}  衣柜id = {WardrobeIdFor(hd)}");
+
+            int found = 0;
+            foreach (var hero in LiveHeroes())
+            {
+                if (hero == null) continue;
+                bool mine = (hero.heroData == hd);
+                sb.AppendLine($"--- Hero 实例: match={mine} go={hero.gameObject.name} active={hero.gameObject.activeInHierarchy}");
+                if (!mine) continue;
+                found++;
+                try
+                {
+                    var sa = hero.heroSkeleton;
+                    sb.AppendLine($"[Diag] heroSkeleton={(sa != null)} sa.enabled={(sa != null && sa.enabled)} sa.valid={(sa != null && sa.valid)} initialSkin={(sa != null ? sa.initialSkinName : "-")}");
+                    if (sa != null)
+                    {
+                        var sk = sa.skeleton;
+                        sb.AppendLine($"[Diag] skeleton={(sk != null)} data={(sk != null && sk.Data != null)}");
+                        if (sk != null)
+                        {
+                            sb.AppendLine($"[Diag] 当前 skin = {(sk.Skin != null ? sk.Skin.Name : "<null>")}");
+                            sb.AppendLine($"[Diag] skeletonTransform.localScale={sa.transform.localScale}  X={sk.X:0.##} Y={sk.Y:0.##}");
+                            sb.AppendLine($"[Diag] slots={sk.Slots.Count}  slotsWithAttachment=" + CountAttached(sk));
+                        }
+                        var mr = sa.GetComponent<MeshRenderer>();
+                        sb.AppendLine($"[Diag] MeshRenderer={(mr != null)} enabled={(mr != null && mr.enabled)} " +
+                                      $"mat={(mr != null && mr.sharedMaterial != null ? mr.sharedMaterial.name : "<null>")}");
+                        var mf = sa.GetComponent<MeshFilter>();
+                        sb.AppendLine($"[Diag] MeshFilter={(mf != null)} mesh={(mf != null && mf.sharedMesh != null)}");
+                    }
+                    var tr = hero.transform;
+                    sb.AppendLine($"[Diag] transform pos={tr.position} localScale={tr.localScale} layer={hero.gameObject.layer}");
+                    var sr = hero.GetComponent<UnityEngine.SpriteRenderer>();
+                    sb.AppendLine($"[Diag] SpriteRenderer(角色底图)={(sr != null)} " +
+                                  $"{(sr != null ? $"enabled={sr.enabled} sprite={(sr.sprite != null)} color={sr.color}" : "")}");
+                }
+                catch (Exception e) { sb.AppendLine("[Diag] 读取 Hero 状态失败: " + e); }
+            }
+            if (found == 0) sb.AppendLine("[Diag] !! 场景里没有找到对应的 Hero 实例（模型根本没创建？）");
+
+            // 战斗相关
+            try
+            {
+                var fc = FightController.Instance;
+                sb.AppendLine($"[Diag] FightController={(fc != null)} fightState={(fc != null ? fc.fightState.ToString() : "-")}");
+            }
+            catch (Exception e) { sb.AppendLine("[Diag] FightController 读取失败: " + e.Message); }
+            sb.AppendLine("========== [Diag] 结束 ==========");
+            Log?.LogInfo(sb.ToString());
+            _diagText = sb.ToString();
+        }
+
+        static int CountAttached(Spine.Skeleton sk)
+        {
+            int n = 0;
+            try
+            {
+                for (int i = 0; i < sk.Slots.Count; i++)
+                    if (sk.Slots.Items[i].Attachment != null) n++;
+            }
+            catch { }
+            return n;
+        }
+
+        string _diagText = "";
+        Vector2 _diagScroll;
 
         // ================================================================ 衣柜
         private static string WKey(HeroData hd) => (hd?.name ?? "?") + "|" + (hd?.jobName ?? "?");
@@ -856,7 +1153,7 @@ namespace HB2CharEditor
                 string job = JobName(hd);
                 string label = $"{hd.name}  {job}  Lv{hd.lv}  {(hd.sex != 0 ? "女" : "男")}";
                 bool now = _sel == i;
-                if (GUILayout.Toggle(now, label, "Button") && !now) { _sel = i; _skinPickerOpen = false; _jobPickerOpen = false; }
+                if (GUILayout.Toggle(now, label, "Button") && !now) { _sel = i; _skinPickerOpen = false; _jobPickerOpen = false; _pendingSex = -1; }
             }
             GUILayout.EndScrollView();
             if (GUILayout.Button("刷新全部")) { RefreshRoster(); foreach (var h in _roster) Scripts.Recalc(h); }
@@ -906,10 +1203,35 @@ namespace HB2CharEditor
         private void DrawFaceTab(HeroData cur)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label("性别", GUILayout.Width(50));
-            if (GUILayout.Button(cur.sex != 0 ? "女 ✓" : "女", GUILayout.Width(60))) { cur.sex = 1; SetWardrobe(cur, ClampSkin(WardrobeIdFor(cur), 1)); Scripts.Recalc(cur, true); }
-            if (GUILayout.Button(cur.sex == 0 ? "男 ✓" : "男", GUILayout.Width(60))) { cur.sex = 0; SetWardrobe(cur, ClampSkin(WardrobeIdFor(cur), 0)); Scripts.Recalc(cur, true); }
+            GUILayout.Label("性别", GUILayout.Width(46));
+            if (GUILayout.Button(cur.sex != 0 ? "女 ✓" : "女", GUILayout.Width(60))) RequestSex(cur, 1);
+            if (GUILayout.Button(cur.sex == 0 ? "男 ✓" : "男", GUILayout.Width(60))) RequestSex(cur, 0);
+            GUILayout.Label("（切换后会自动重建模型）", GUILayout.Width(200));
+            if (GUILayout.Button("修复隐身", GUILayout.Width(90))) FixInvisible(cur);
             GUILayout.EndHorizontal();
+
+            // 职业不支持目标性别时的二次确认
+            if (_pendingSex >= 0)
+            {
+                string jn = JobNameById(CurrentJobId(cur));
+                GUILayout.Label($"[警告] 当前职业「{jn}」没有{(_pendingSex != 0 ? "女" : "男")}性模型素材 —— " +
+                                "强制修改会导致角色隐形（可用「修复隐身」救回，或切回原性别）。是否强制修改？");
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("强制修改", GUILayout.Width(110)))
+                {
+                    int s = _pendingSex; _pendingSex = -1;
+                    SwitchSex(cur, s);
+                }
+                if (GUILayout.Button("取消", GUILayout.Width(80))) _pendingSex = -1;
+                GUILayout.EndHorizontal();
+            }
+            if (!string.IsNullOrEmpty(_diagText))
+            {
+                GUILayout.Label("—— 上次诊断结果（同时写进了 LogOutput.log）——");
+                _diagScroll = GUILayout.BeginScrollView(_diagScroll, GUILayout.Height(120));
+                GUILayout.Label(_diagText);
+                GUILayout.EndScrollView();
+            }
 
             GUILayout.Space(4);
             GUILayout.Label("—— 长相（-1 = 隐藏，循环：隐藏→1→…→上限→隐藏）——");
@@ -1248,12 +1570,19 @@ namespace HB2CharEditor
             if (_jobPickerOpen)
             {
                 _jobScroll = GUILayout.BeginScrollView(_jobScroll, GUILayout.Height(200));
+                int hidden = 0;
                 for (int id = 0; id <= 50; id++)
                 {
                     var jobItem = JobById(id);
                     if (jobItem == null) continue;
+
+                    // 当前性别没有模型素材的职业不予显示（否则选完角色会隐形）
+                    bool sexOk = JobSupportsSex(jobItem, cur.sex);
+                    if (!sexOk && id != curId) { hidden++; continue; }
+
                     bool sel = id == curId;
                     string label = $"[{id}] {jobItem.name}{(jobItem.hide ? "（隐藏职业）" : "")}";
+                    if (!sexOk) label += "（无本性别素材）";
                     if (GUILayout.Toggle(sel, sel ? "★ " + label : label, "Button") && !sel)
                     {
                         if (Scripts.ChangeJob(cur, id))
@@ -1265,6 +1594,8 @@ namespace HB2CharEditor
                     }
                 }
                 GUILayout.EndScrollView();
+                if (hidden > 0)
+                    GUILayout.Label($"已隐藏 {hidden} 个「{(cur.sex != 0 ? "女" : "男")}性没有模型素材」的职业");
             }
 
             GUILayout.Space(4);
