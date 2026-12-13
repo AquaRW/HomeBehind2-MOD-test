@@ -361,11 +361,44 @@ namespace HB2CharEditor
             return d.ToString(pct ? "+0.##;-0.##;0" : "+0.###;-0.###;0") + (pct ? "%" : "");
         }
 
-        /// 按显示值增减（供面板的 ±按钮用）
+        /// 按显示值增减（保留给精确输入用）
         public static void SpeAddDisplay(HeroData hd, int i, float deltaDisplay)
         {
             float disp = SpeRawToDisplay(i, SpeGet(hd, i)) + deltaDisplay;
             SpeSet(hd, i, SpeDisplayToRaw(i, disp));
+        }
+
+        /// 该类型的「每点数值」（= heroSpeDataBase[i].speValue）
+        /// 游戏里所有随机天赋/词条都是按「点数 × 这个值」分配的：
+        ///   力量 1 / 生命上限 2 / 伤害 0.5 / 护甲 1 ……
+        ///   生命上限% 0.02 / 护甲% 0.04 / 速度 0.02 / 战利品 0.02 ……
+        public static float SpePointValue(int i)
+        {
+            try
+            {
+                var gd = ReGameDataController.Instance;
+                var b = gd?.heroSpeDataBase;
+                if (b != null && i >= 0 && i < b.Count && b[i] != null) return b[i].speValue;
+            }
+            catch { }
+            return 1f;
+        }
+
+        /// 按「点数」增减：raw += points × speValue
+        public static void SpeAddPoints(HeroData hd, int i, int points)
+        {
+            if (points == 0) return;
+            SpeSet(hd, i, SpeGet(hd, i) + points * SpePointValue(i));
+        }
+
+        /// 「每点 = +2%」这样的说明文本
+        public static string SpePointText(int i)
+        {
+            float v = SpePointValue(i);
+            bool pct = SpeIsPercent(i);
+            float d = pct ? v * 100f : v;
+            string s = d.ToString(pct ? "0.##" : "0.###");
+            return pct ? ("每点 " + s + "%") : ("每点 " + s);
         }
 
         /// 直接设定显示值（供精确输入用）
@@ -520,7 +553,7 @@ namespace HB2CharEditor
     {
         public const string GUID = "com.aquaregia.hb2.chareditor";
         public const string NAME = "HB2 Character Editor";
-        public const string VERSION = "0.8.0";
+        public const string VERSION = "0.8.2";
 
         internal static ManualLogSource Log;
         static ConfigEntry<bool> CfgVerbose;
@@ -541,6 +574,7 @@ namespace HB2CharEditor
         bool _skinPickerOpen, _jobPickerOpen;
         Vector2 _skinScroll, _jobScroll;
         int _pendingSex = -1;      // 待二次确认的性别（-1 = 无）
+        int _pendingJob = -1;      // 待二次确认的职业 id（-1 = 无）
 
         // 持久化
         static readonly Dictionary<string, int> Wardrobe = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -666,20 +700,11 @@ namespace HB2CharEditor
         private static List<int> ValidSkins(int sex)
         {
             var res = new List<int>();
-            Spine.SkeletonData data = null;
-            try
-            {
-                foreach (var hero in LiveHeroes())
-                {
-                    var sa = hero != null ? hero.heroSkeleton : null;
-                    if (sa != null && sa.skeleton != null && sa.skeleton.Data != null) { data = sa.skeleton.Data; break; }
-                }
-            }
-            catch { }
+            var data = SkData();
             for (int id = 0; id <= 50; id++)
             {
                 if (data == null) { res.Add(id); continue; }
-                try { if (data.FindSkin(SkinName(id, sex)) != null) res.Add(id); } catch { }
+                if (SkinExists(SkinName(id, sex))) res.Add(id);
             }
             return res;
         }
@@ -766,20 +791,54 @@ namespace HB2CharEditor
             catch (Exception e) { Log?.LogError("[Skin] " + e.Message); }
         }
 
-        /// 任意 skin 名是否存在于当前 Spine 数据里
-        private static bool SkinExists(string skinName)
+        // ================================================================ 素材查询（带缓存）
+        // ★ 性能：以前 SkinExists 每次都调 FindObjectsOfType<Hero>()，
+        //   职业下拉 51 行就是每帧 51 次全场景遍历，fps 直接掉到十几帧。
+        //   现在 SkeletonData 只取一次，FindSkin 结果也缓存，之后全是字典命中。
+
+        static Spine.SkeletonData _skData;
+        static readonly Dictionary<string, bool> _skinCache = new Dictionary<string, bool>();
+
+        /// 取一次 Spine 的 SkeletonData（所有角色的服装 skin 都定义在这份数据里）
+        private static Spine.SkeletonData SkData()
         {
+            if (_skData != null) return _skData;
             try
             {
                 foreach (var hero in LiveHeroes())
                 {
                     var sa = hero != null ? hero.heroSkeleton : null;
-                    if (sa == null || sa.skeleton == null || sa.skeleton.Data == null) continue;
-                    return sa.skeleton.Data.FindSkin(skinName) != null;
+                    if (sa != null && sa.skeleton != null && sa.skeleton.Data != null)
+                    {
+                        _skData = sa.skeleton.Data;
+                        break;
+                    }
                 }
             }
             catch { }
-            return true;   // 读不到数据时不拦人
+            return _skData;
+        }
+
+        /// 清缓存（切场景后重新取一份）
+        internal static void InvalidateSkinCache()
+        {
+            _skData = null;
+            _skinCache.Clear();
+        }
+
+        /// 任意 skin 名是否存在于当前 Spine 数据里（结果缓存）
+        private static bool SkinExists(string skinName)
+        {
+            if (string.IsNullOrEmpty(skinName)) return false;
+            bool v;
+            if (_skinCache.TryGetValue(skinName, out v)) return v;
+
+            var data = SkData();
+            if (data == null) return true;        // 数据还没就绪：不拦人，也别写缓存
+            try { v = data.FindSkin(skinName) != null; }
+            catch { v = true; }
+            _skinCache[skinName] = v;
+            return v;
         }
 
         /// 某个职业在指定性别下有没有模型素材（职业装 skin 存不存在）
@@ -793,18 +852,8 @@ namespace HB2CharEditor
         /// 该角色「当前性别 + 职业」的默认服装是否存在
         private static bool JobSkinExists(HeroData hd)
         {
-            try
-            {
-                var name = JobSkinName(hd);
-                foreach (var hero in LiveHeroes())
-                {
-                    var sa = hero != null ? hero.heroSkeleton : null;
-                    if (sa == null || sa.skeleton == null || sa.skeleton.Data == null) continue;
-                    return sa.skeleton.Data.FindSkin(name) != null;
-                }
-            }
-            catch { }
-            return true;
+            try { return SkinExists(JobSkinName(hd)); }
+            catch { return true; }
         }
 
         /// 当前性别下第一个可用的服装 id
@@ -815,6 +864,30 @@ namespace HB2CharEditor
         }
 
         private void ApplyOutfit(Hero hero, HeroData hd) => ApplyOutfitStatic(hero, hd);
+
+        /// 执行转职，并在换完后保证「职业 × 性别」这个组合有模型素材，
+        /// 否则自动换一套该性别可用的服装，最后重建渲染器。
+        private void DoChangeJob(HeroData hd, int jobId)
+        {
+            if (!Scripts.ChangeJob(hd, jobId)) return;
+
+            if (!JobSkinExists(hd))
+            {
+                int fb = FirstValidSkin(hd.sex);
+                if (fb >= 0)
+                {
+                    SetWardrobe(hd, fb);
+                    Log?.LogWarning($"[Job] {hd.name} 新职业无{(hd.sex != 0 ? "女" : "男")}性素材，服装换成 [{fb}] {JobNameById(fb)}");
+                }
+                else Log?.LogError($"[Job] {hd.name} 该性别没有任何可用服装");
+            }
+            Scripts.Recalc(hd, true);
+            RebuildSkeleton(hd);
+
+            Log?.LogInfo($"[Job] {hd.name} → {JobNameById(jobId)}");
+            _jobPickerOpen = false;
+            _jobScroll = Vector2.zero;
+        }
 
         /// 请求切换性别：当前职业支持目标性别就直接切，不支持就先弹二次确认
         private void RequestSex(HeroData hd, int sex)
@@ -1153,7 +1226,7 @@ namespace HB2CharEditor
                 string job = JobName(hd);
                 string label = $"{hd.name}  {job}  Lv{hd.lv}  {(hd.sex != 0 ? "女" : "男")}";
                 bool now = _sel == i;
-                if (GUILayout.Toggle(now, label, "Button") && !now) { _sel = i; _skinPickerOpen = false; _jobPickerOpen = false; _pendingSex = -1; }
+                if (GUILayout.Toggle(now, label, "Button") && !now) { _sel = i; _skinPickerOpen = false; _jobPickerOpen = false; _pendingSex = -1; _pendingJob = -1; }
             }
             GUILayout.EndScrollView();
             if (GUILayout.Button("刷新全部")) { RefreshRoster(); foreach (var h in _roster) Scripts.Recalc(h); }
@@ -1431,8 +1504,8 @@ namespace HB2CharEditor
 
         private void DrawSpeTab(HeroData cur)
         {
-            GUILayout.Label("—— 角色天赋加成（数字与游戏内「天赋」页完全一致）——");
-            GUILayout.Label("百分比类：输入 10 = +10%（游戏内部存 0.1）｜数值类：输入 5 = +5｜都支持小数");
+            GUILayout.Label("—— 角色天赋加成（按「点数」修改，与游戏内部分配方式一致）——");
+            GUILayout.Label("游戏里的随机天赋/事件奖励/装备词条都是按「点数 × 每点数值」发放的；这里也按点数加减。");
 
             GUILayout.BeginHorizontal();
             _showAllSpe = GUILayout.Toggle(_showAllSpe, "显示全部 26 项", GUILayout.Width(150));
@@ -1450,18 +1523,17 @@ namespace HB2CharEditor
                 if (!nz && !_showAllSpe) continue;
 
                 bool pct = Scripts.SpeIsPercent(i);
-                float fine = pct ? 0.1f : 0.1f;        // 细步长（显示单位）
-                float coarse = pct ? 1f : 1f;          // 粗步长（显示单位）
 
                 GUILayout.BeginHorizontal();
                 Color old = GUI.color;
                 if (!nz) GUI.color = new Color(0.62f, 0.62f, 0.62f);
-                GUILayout.Label($"{i,2}. {Scripts.SpeName(i)}", GUILayout.Width(150));
-                GUILayout.Label(Scripts.SpeValueText(raw, pct), GUILayout.Width(96));
-                if (GUILayout.Button("-1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, -coarse);
-                if (GUILayout.Button("-0.1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, -fine);
-                if (GUILayout.Button("+0.1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, +fine);
-                if (GUILayout.Button("+1", GUILayout.Width(52))) Scripts.SpeAddDisplay(cur, i, +coarse);
+                GUILayout.Label($"{i,2}. {Scripts.SpeName(i)}", GUILayout.Width(130));
+                GUILayout.Label(Scripts.SpeValueText(raw, pct), GUILayout.Width(90));
+                GUILayout.Label(Scripts.SpePointText(i), GUILayout.Width(110));
+                if (GUILayout.Button("-5", GUILayout.Width(44))) Scripts.SpeAddPoints(cur, i, -5);
+                if (GUILayout.Button("-1", GUILayout.Width(44))) Scripts.SpeAddPoints(cur, i, -1);
+                if (GUILayout.Button("+1", GUILayout.Width(44))) Scripts.SpeAddPoints(cur, i, +1);
+                if (GUILayout.Button("+5", GUILayout.Width(44))) Scripts.SpeAddPoints(cur, i, +5);
                 GUI.color = old;
                 bool isSel = _speSel == i;
                 if (GUILayout.Toggle(isSel, isSel ? "● 选中" : "选中", "Button", GUILayout.Width(60)) && !isSel)
@@ -1472,9 +1544,9 @@ namespace HB2CharEditor
                 GUILayout.EndHorizontal();
             }
 
-            // ---------------- 精确输入区 ----------------
+            // ---------------- 精确输入区（按点数） ----------------
             GUILayout.Space(6);
-            GUILayout.Label("—— 精确输入（点上面的「选中」选择要改的项）——");
+            GUILayout.Label("—— 按点数精确设定（点上面的「选中」选择要改的项）——");
             if (_speSel < 0 || _speSel >= count)
             {
                 GUILayout.Label("尚未选中任何项。");
@@ -1483,11 +1555,13 @@ namespace HB2CharEditor
 
             bool pctSel = Scripts.SpeIsPercent(_speSel);
             float curRaw = Scripts.SpeGet(cur, _speSel);
-            GUILayout.Label($"目标：{_speSel}. {Scripts.SpeName(_speSel)}   当前 {Scripts.SpeValueText(curRaw, pctSel)}   "
-                          + (pctSel ? "（输入 10 = +10%）" : "（输入 5 = +5）"));
+            float pv = Scripts.SpePointValue(_speSel);
+            int curPoints = Math.Abs(pv) > 1e-9f ? Mathf.RoundToInt(curRaw / pv) : 0;
+            GUILayout.Label($"目标：{_speSel}. {Scripts.SpeName(_speSel)}   当前 {Scripts.SpeValueText(curRaw, pctSel)}"
+                          + $"  ≈ {curPoints} 点   （{Scripts.SpePointText(_speSel)}）");
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label("输入", GUILayout.Width(36));
+            GUILayout.Label("点数", GUILayout.Width(36));
             GUILayout.Label(string.IsNullOrEmpty(_speInput) ? "—" : _speInput, GUILayout.Width(130));
             if (GUILayout.Button("应用", GUILayout.Width(70))) ApplySpeInput(cur, pctSel);
             if (GUILayout.Button("清空输入", GUILayout.Width(84))) _speInput = "";
@@ -1501,10 +1575,9 @@ namespace HB2CharEditor
             GUILayout.BeginHorizontal();
             for (int d = 8; d <= 9; d++) { int dd = d; if (GUILayout.Button(dd.ToString(), GUILayout.Width(38))) AppendSpeInput(dd.ToString()); }
             if (GUILayout.Button("0", GUILayout.Width(38))) AppendSpeInput("0");
-            if (GUILayout.Button(".", GUILayout.Width(38))) AppendSpeInput(".");
             if (GUILayout.Button("±", GUILayout.Width(38))) ToggleSpeSign();
             if (GUILayout.Button("←", GUILayout.Width(38))) BackspaceSpeInput();
-            GUILayout.Label("支持负数与小数", GUILayout.Width(140));
+            GUILayout.Label("填整数点数，支持负数", GUILayout.Width(140));
             GUILayout.EndHorizontal();
         }
 
@@ -1529,15 +1602,15 @@ namespace HB2CharEditor
 
         private void ApplySpeInput(HeroData cur, bool pct)
         {
-            float disp;
-            if (!float.TryParse(_speInput, System.Globalization.NumberStyles.Float,
-                                System.Globalization.CultureInfo.InvariantCulture, out disp))
+            int pts;
+            if (!int.TryParse(_speInput, System.Globalization.NumberStyles.Integer,
+                              System.Globalization.CultureInfo.InvariantCulture, out pts))
             {
-                Log.LogWarning($"[Spe] 输入无效：\"{_speInput}\"（只接受数字、小数点和负号）");
+                Log.LogWarning($"[Spe] 输入无效：\"{_speInput}\"（这里填的是「点数」，只接受整数）");
                 return;
             }
-            Scripts.SpeSetDisplay(cur, _speSel, disp);
-            Log.LogInfo($"[Spe] {Scripts.SpeName(_speSel)} 设为 {disp}{(pct ? "%" : "")}");
+            Scripts.SpeSet(cur, _speSel, pts * Scripts.SpePointValue(_speSel));
+            Log.LogInfo($"[Spe] {Scripts.SpeName(_speSel)} 设为 {pts} 点 = {Scripts.SpeValueText(Scripts.SpeGet(cur, _speSel), pct)}");
             _speInput = "";
         }
 
@@ -1570,32 +1643,47 @@ namespace HB2CharEditor
             if (_jobPickerOpen)
             {
                 _jobScroll = GUILayout.BeginScrollView(_jobScroll, GUILayout.Height(200));
-                int hidden = 0;
                 for (int id = 0; id <= 50; id++)
                 {
                     var jobItem = JobById(id);
                     if (jobItem == null) continue;
 
-                    // 当前性别没有模型素材的职业不予显示（否则选完角色会隐形）
-                    bool sexOk = JobSupportsSex(jobItem, cur.sex);
-                    if (!sexOk && id != curId) { hidden++; continue; }
+                    bool maleOk = JobSupportsSex(jobItem, 0);
+                    bool femaleOk = JobSupportsSex(jobItem, 1);
+                    bool sexOk = cur.sex != 0 ? femaleOk : maleOk;
+
+                    string tag = "";
+                    if (!maleOk && femaleOk) tag = "（女性限定）";
+                    else if (maleOk && !femaleOk) tag = "（男性限定）";
+                    else if (!maleOk && !femaleOk) tag = "（无模型素材）";
 
                     bool sel = id == curId;
-                    string label = $"[{id}] {jobItem.name}{(jobItem.hide ? "（隐藏职业）" : "")}";
-                    if (!sexOk) label += "（无本性别素材）";
+                    string label = $"[{id}] {jobItem.name}{(jobItem.hide ? "（隐藏职业）" : "")}{tag}";
+                    if (!sexOk && !sel) label += "  ← 当前性别不可用";
                     if (GUILayout.Toggle(sel, sel ? "★ " + label : label, "Button") && !sel)
                     {
-                        if (Scripts.ChangeJob(cur, id))
-                        {
-                            Log.LogInfo($"[Job] {cur.name} → {JobNameById(id)}");
-                            _jobPickerOpen = false;
-                            _jobScroll = Vector2.zero;
-                        }
+                        if (sexOk) DoChangeJob(cur, id);
+                        else _pendingJob = id;        // 不支持当前性别 → 先弹确认
                     }
                 }
                 GUILayout.EndScrollView();
-                if (hidden > 0)
-                    GUILayout.Label($"已隐藏 {hidden} 个「{(cur.sex != 0 ? "女" : "男")}性没有模型素材」的职业");
+
+                // 职业不支持当前性别时的二次确认
+                if (_pendingJob >= 0)
+                {
+                    var pj = JobById(_pendingJob);
+                    string pjn = pj != null ? pj.name : ("#" + _pendingJob);
+                    GUILayout.Label($"[警告] 职业「{pjn}」没有{(cur.sex != 0 ? "女" : "男")}性模型素材 —— " +
+                                    "强制切换会把服装换成该性别可用的替代套装（不然模型会隐形）。是否继续？");
+                    GUILayout.BeginHorizontal();
+                    if (GUILayout.Button("强制切换", GUILayout.Width(110)))
+                    {
+                        int j = _pendingJob; _pendingJob = -1;
+                        DoChangeJob(cur, j);
+                    }
+                    if (GUILayout.Button("取消", GUILayout.Width(80))) _pendingJob = -1;
+                    GUILayout.EndHorizontal();
+                }
             }
 
             GUILayout.Space(4);
